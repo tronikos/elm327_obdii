@@ -121,7 +121,12 @@ class CustomQueryItem:
                     raw.decode(errors="ignore").strip(),
                 )
                 return None
-        clean = extract_clean_payload(raw, self.pid.mode)
+        clean = extract_clean_payload(
+            raw,
+            self.pid.mode,
+            query=self.pid.query,
+            can_filter=self.context.filter,
+        )
         _LOGGER.debug(
             "Custom query %s: raw=%s, clean=%s",
             self.pid.id,

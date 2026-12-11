@@ -1,8 +1,8 @@
 """OBDb vehicle profile importer.
 
-Translates OBDb signal definitions (from ``matrix_data.json`` and
-per-vehicle repo ``default.json``) into our internal
-:class:`ProfileConfig`.
+Translates OBDb signal definitions (from per-vehicle GitHub repo
+``signalsets/v3/default.json`` or legacy ``matrix_data.json`` lists)
+into our internal :class:`ProfileConfig`.
 
 OBDb uses a structured ``fmt`` dict for formulas — this maps directly
 to our internal representation with no translation loss. The importer
@@ -10,9 +10,8 @@ handles:
 
   - Unit translation (OBDb long names → HA abbreviations)
   - ``suggestedMetric`` → ``device_class`` mapping
-  - Year filtering via ``modelYears`` (matrix) or ``dbgfilter`` (repo)
-  - Receive address (``rax``) from the per-vehicle repo, falling back
-    to ``None`` when only the matrix is available
+  - Year filtering via ``filter`` (repo) or ``modelYears`` (legacy matrix)
+  - Receive address (``rax``) from the per-vehicle repo
   - Flow control (``fcm1``) and extra init (``fcm1`` → ``ATFCSM1``)
   - Enumeration signals (``fmt.map``) → string-valued sensors
 """
@@ -35,40 +34,61 @@ OBDB_UNIT_MAP: dict[str, str] = {
     "degrees": "°",
     "fahrenheit": "°F",
     "gallons": "gal",
+    "gallonsPerHour": "gal/h",
     "gramsPerLiter": "g/L",
     "gramsPerSecond": "g/s",
     "gravity": "g",
     "hertz": "Hz",
     "hours": "h",
+    "joules": "J",
+    "kelvin": "K",
+    "kiloamps": "kA",
     "kilogramsPerHour": "kg/h",
+    "kilojoules": "kJ",
     "kilometers": "km",
     "kilometersPerHour": "km/h",
     "kiloohms": "kΩ",
     "kilopascal": "kPa",
+    "kilovolts": "kV",
     "kilowattHours": "kWh",
+    "kilowattHoursPer100Kilometers": "kWh/100km",
     "kilowattHoursPer100Miles": "kWh/100mi",
     "kilowatts": "kW",
+    "kilowattsPerHour": "kW/h",
     "liters": "L",
     "litersPerHour": "L/h",
+    "megaohms": "MΩ",
     "meters": "m",
     "metersPerSecond": "m/s",
     "metersPerSecondSquared": "m/s²",
     "miles": "mi",
     "milesPerHour": "mph",
+    "milesPerKilowattHour": "mi/kWh",
+    "milliampereHours": "mAh",
     "milliamps": "mA",
+    "millimeters": "mm",
+    "milliohms": "mΩ",
     "milliseconds": "ms",
+    "millivolts": "mV",
+    "milliwatts": "mW",
     "minutes": "min",
+    "newtonMeters": "N·m",
     "newtonmeters": "N·m",
     "ohms": "Ω",
     "percent": "%",
     "powerSteeringAngle": "°",
     "psi": "psi",
     "revolutionsPerMinute": "rpm",
+    "rpm": "rpm",
     "seconds": "s",
     "volts": "V",
     "watts": "W",
-    "kilowattsPerHour": "kW/h",
 }
+
+# OBDb dimensionless / non-unit markers that map to None in HA.
+_OBDB_UNITLESS: frozenset[str] = frozenset(
+    {"", "none", "None", "scalar", "unknown", "normal"}
+)
 
 # OBDb suggestedMetric → our device_class string.
 OBDB_SUGGESTED_METRIC_MAP: dict[str, str] = {
@@ -78,6 +98,7 @@ OBDB_SUGGESTED_METRIC_MAP: dict[str, str] = {
     "vehicleSpeed": "speed",
     "fuelLevel": "battery",
     "batteryVoltage": "voltage",
+    "starterBatteryVoltage": "voltage",
     "batteryCurrent": "current",
     "batteryTemperature": "temperature",
     "ambientTemperature": "temperature",
@@ -87,35 +108,94 @@ OBDB_SUGGESTED_METRIC_MAP: dict[str, str] = {
 }
 
 
+def _strict_int(val: Any) -> int | None:
+    """Return ``val`` if it is an ``int`` (excluding ``bool``), else ``None``."""
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def extract_obdb_model_years(repo_default: dict[str, Any] | None) -> list[int]:
+    """Extract sorted candidate model years referenced by a repo ``default.json``.
+
+    Inspects command ``filter`` objects to find model years where command
+    definitions vary. Returns ``[]`` if no year filters are defined.
+    """
+    if not repo_default or not isinstance(repo_default.get("commands"), list):
+        return []
+    years: set[int] = set()
+    for cmd in repo_default["commands"]:
+        if not isinstance(cmd, dict):
+            continue
+        cmd_filter = cmd.get("filter")
+        if not isinstance(cmd_filter, dict):
+            continue
+        years_list = cmd_filter.get("years")
+        if isinstance(years_list, list):
+            for y in years_list:
+                year_int = _strict_int(y)
+                if year_int is not None:
+                    years.add(year_int)
+        from_year = _strict_int(cmd_filter.get("from"))
+        to_year = _strict_int(cmd_filter.get("to"))
+        if from_year is not None and to_year is not None:
+            if from_year < to_year and to_year - from_year <= 50:
+                years.update(range(from_year, to_year + 1))
+            else:
+                years.add(from_year)
+                years.add(to_year)
+        elif from_year is not None:
+            years.add(from_year)
+        elif to_year is not None:
+            years.add(to_year)
+    return sorted(years)
+
+
 def import_obdb_profile(
-    matrix_signals: list[dict[str, Any]],
+    matrix_signals: list[dict[str, Any]] | None = None,
     repo_default: dict[str, Any] | None = None,
     selected_year: int | None = None,
+    *,
+    make: str = "",
+    model: str = "",
 ) -> ProfileConfig:
     """Translate OBDb signals into a :class:`ProfileConfig`.
 
     Args:
-        matrix_signals: List of signal dicts from ``matrix_data.json``
-            for a single ``(make, model)``.
+        matrix_signals: Optional list of signal dicts (legacy
+            ``matrix_data.json`` shape). When empty or ``None``, signals
+            are imported directly from ``repo_default``.
         repo_default: Optional dict from the per-vehicle repo's
-            ``signalsets/v3/default.json``. Provides ``rax``,
-            ``fcm1``, and ``dbgfilter``. If ``None``, the import
-            omits ATCRA (receive filter).
+            ``signalsets/v3/default.json``. Provides commands, signals,
+            ``hdr``, ``rax``, ``fcm1``, and ``filter``.
         selected_year: If not ``None``, filter signals by model year
-            using ``modelYears`` (matrix) or ``dbgfilter`` (repo).
+            using ``filter`` (repo) or ``modelYears`` (legacy matrix).
+        make: Optional vehicle make (used for provenance when importing
+            directly from ``repo_default``).
+        model: Optional vehicle model (used for provenance when importing
+            directly from ``repo_default``).
 
     Returns:
         A :class:`ProfileConfig` with standard_pids (always empty —
         OBDb signals are custom by definition) and custom_pids.
     """
-    make = ""
-    model = ""
-    if matrix_signals:
+    if not make and not model and matrix_signals:
         make = matrix_signals[0].get("make", "")
         model = matrix_signals[0].get("model", "")
-    source = f"import:obdb:{make}:{model}"
+    source = f"import:obdb:{make}:{model}" if (make or model) else "import:obdb"
 
-    # Build a lookup from repo commands for rax/fcm1/dbgfilter.
+    # Direct import from per-vehicle repo default.json when matrix_signals
+    # is empty or omitted.
+    if not matrix_signals:
+        if not repo_default or not isinstance(repo_default.get("commands"), list):
+            return ProfileConfig(standard_pids=[], custom_pids=[])
+        return _import_from_repo_default(
+            repo_default,
+            selected_year=selected_year,
+            source=source,
+            make=make,
+            model=model,
+        )
+
+    # Build a lookup from repo commands for rax/fcm1/filter.
     repo_cmd_map: dict[str, dict[str, Any]] = {}
     if repo_default and isinstance(repo_default.get("commands"), list):
         for cmd in repo_default["commands"]:
@@ -134,53 +214,29 @@ def import_obdb_profile(
             ):
                 continue
 
-            fmt = _extract_fmt(signal)
-            if fmt is None:
-                continue
-
             mode, query = _extract_mode_query(signal)
             if not mode:
                 continue
 
-            # Look up repo-level rax/fcm1/dbgfilter.
+            # Look up repo-level rax/fcm1/filter.
             repo_cmd = repo_cmd_map.get(f"{mode}{query}", {})
             if repo_cmd:
-                # Year filter (repo dbgfilter).
                 if selected_year is not None and not _year_matches_repo(
                     repo_cmd, selected_year
                 ):
                     continue
 
-            can_header = signal.get("hdr")
-            can_filter = repo_cmd.get("rax") if repo_cmd else None
-            init_extra = _build_init_extra(signal, repo_cmd)
-
-            unit = _translate_unit(signal.get("unit") or fmt.get("unit"))
-            device_class = _translate_device_class(signal, fmt)
-            state_class = _translate_state_class(signal, fmt)
-
-            pid_id = (
-                signal.get("id") or f"{mode}:{query}:{signal.get('name', 'unnamed')}"
+            pid = _build_custom_pid(
+                signal=signal,
+                mode=mode,
+                query=query,
+                can_header=signal.get("hdr"),
+                can_filter=repo_cmd.get("rax") if repo_cmd else None,
+                repo_cmd=repo_cmd,
+                source=source,
             )
-            custom.append(
-                CustomPid(
-                    id=pid_id,
-                    name=signal.get("name") or pid_id,
-                    mode=mode,
-                    query=query,
-                    fmt=fmt,
-                    can_header=can_header,
-                    can_filter=can_filter,
-                    init_extra=init_extra,
-                    unit=unit,
-                    device_class=device_class,
-                    state_class=state_class,
-                    min_value=as_float(fmt.get("min")),
-                    max_value=as_float(fmt.get("max")),
-                    model_years=_extract_model_years(signal, repo_cmd),
-                    source=source,
-                )
-            )
+            if pid is not None:
+                custom.append(pid)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning(
                 "Skipping malformed OBDb signal %r in %s %s: %s",
@@ -193,11 +249,110 @@ def import_obdb_profile(
     return ProfileConfig(standard_pids=[], custom_pids=custom)
 
 
+def _import_from_repo_default(
+    repo_default: dict[str, Any],
+    *,
+    selected_year: int | None,
+    source: str,
+    make: str,
+    model: str,
+) -> ProfileConfig:
+    """Import all signals directly from a repo ``signalsets/v3/default.json``."""
+    custom: list[CustomPid] = []
+    for cmd in repo_default.get("commands", []):
+        if not isinstance(cmd, dict):
+            continue
+        if selected_year is not None and not _year_matches_repo(cmd, selected_year):
+            continue
+        mode, query = _extract_mode_query(cmd)
+        if not mode:
+            continue
+        can_header = cmd.get("hdr")
+        can_filter = cmd.get("rax")
+        signals = cmd.get("signals")
+        if not isinstance(signals, list):
+            continue
+        for signal in signals:
+            if not isinstance(signal, dict):
+                continue
+            try:
+                pid = _build_custom_pid(
+                    signal=signal,
+                    mode=mode,
+                    query=query,
+                    can_header=can_header,
+                    can_filter=can_filter,
+                    repo_cmd=cmd,
+                    source=source,
+                )
+                if pid is not None:
+                    custom.append(pid)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Skipping malformed OBDb signal %r in %s %s: %s",
+                    signal.get("id", "?"),
+                    make,
+                    model,
+                    err,
+                )
+
+    return ProfileConfig(standard_pids=[], custom_pids=custom)
+
+
+def _build_custom_pid(
+    *,
+    signal: dict[str, Any],
+    mode: str,
+    query: str,
+    can_header: str | None,
+    can_filter: str | None,
+    repo_cmd: dict[str, Any],
+    source: str,
+) -> CustomPid | None:
+    """Build a :class:`CustomPid` from a single OBDb signal dict."""
+    raw_fmt = signal.get("fmt")
+    raw_unit = signal.get("unit") or (
+        raw_fmt.get("unit") if isinstance(raw_fmt, dict) else None
+    )
+
+    fmt = _extract_fmt(signal)
+    if fmt is None:
+        return None
+
+    init_extra = _build_init_extra(signal, repo_cmd)
+    unit = _translate_unit(raw_unit if isinstance(raw_unit, str) else None)
+    device_class = _translate_device_class(
+        signal, fmt, raw_unit if isinstance(raw_unit, str) else ""
+    )
+    state_class = _translate_state_class(signal, fmt)
+
+    pid_id = signal.get("id") or f"{mode}:{query}:{signal.get('name', 'unnamed')}"
+    return CustomPid(
+        id=pid_id,
+        name=signal.get("name") or pid_id,
+        mode=mode,
+        query=query,
+        fmt=fmt,
+        can_header=can_header,
+        can_filter=can_filter,
+        init_extra=init_extra,
+        unit=unit,
+        device_class=device_class,
+        state_class=state_class,
+        min_value=as_float(fmt.get("min")),
+        max_value=as_float(fmt.get("max")),
+        model_years=_extract_model_years(signal, repo_cmd),
+        source=source,
+    )
+
+
 class ObdbImporter:
     """Protocol-conforming importer for runtime dispatch."""
 
     def can_handle(self, raw: object) -> bool:
-        """Return True if ``raw`` looks like OBDb matrix signals."""
+        """Return True if ``raw`` looks like an OBDb repo signalset or signal list."""
+        if isinstance(raw, dict):
+            return isinstance(raw.get("commands"), list)
         return (
             isinstance(raw, list)
             and bool(raw)
@@ -205,10 +360,14 @@ class ObdbImporter:
         )
 
     def import_profile(self, raw: object) -> ProfileConfig:
-        """Translate OBDb signals into a :class:`ProfileConfig`."""
-        if not isinstance(raw, list):
-            raise TypeError(f"OBDb signals must be a list, got {type(raw).__name__}")
-        return import_obdb_profile(raw)
+        """Translate OBDb repo signalset or signal list into a :class:`ProfileConfig`."""
+        if isinstance(raw, dict):
+            return import_obdb_profile(repo_default=raw)
+        if isinstance(raw, list):
+            return import_obdb_profile(raw)
+        raise TypeError(
+            f"OBDb input must be a repo dict or signal list, got {type(raw).__name__}"
+        )
 
 
 def _repo_cmd_key(cmd: dict[str, Any]) -> str | None:
@@ -230,23 +389,46 @@ def _extract_fmt(signal: dict[str, Any]) -> dict[str, Any] | None:
     result: dict[str, Any] = {}
     bix = fmt.get("bix", signal.get("bitOffset", 0))
     length = fmt.get("len", signal.get("bitLength", 0))
-    if not isinstance(bix, int) or not isinstance(length, int):
+    if (
+        not isinstance(bix, int)
+        or isinstance(bix, bool)
+        or bix < 0
+        or not isinstance(length, int)
+        or isinstance(length, bool)
+    ):
         return None
     if length < 1 or length > 64:
         return None
     result["bix"] = bix
     result["len"] = length
     for key in ("mul", "div", "add", "min", "max", "nullmin", "nullmax"):
-        if key in fmt and fmt[key] is not None:
-            result[key] = fmt[key]
+        val = fmt.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            result[key] = val
+    if result.get("div") == 0:
+        return None
     for key in ("sign", "blsb"):
         if fmt.get(key):
             result[key] = True
     if isinstance(fmt.get("map"), dict):
-        result["map"] = {
-            str(k): v.get("value", str(k)) if isinstance(v, dict) else str(v)
-            for k, v in fmt["map"].items()
-        }
+        mapped: dict[str, str] = {}
+        for k, v in fmt["map"].items():
+            key_str = str(k)
+            if not key_str.lstrip("-").isdigit():
+                continue
+            mapped[key_str] = (
+                str(v.get("value", key_str)) if isinstance(v, dict) else str(v)
+            )
+        result["map"] = mapped
+    elif (
+        "min" not in result
+        and "max" in result
+        and isinstance(result["max"], (int, float))
+        and result["max"] > 0
+    ):
+        # OBDb's scaling schema defaults omitted min to 0 when a positive max
+        # bound is present (negative ranges always specify min explicitly).
+        result["min"] = 0
     return result
 
 
@@ -263,13 +445,15 @@ def _extract_mode_query(signal: dict[str, Any]) -> tuple[str, str]:
 
 def _translate_unit(obdb_unit: str | None) -> str | None:
     """Translate an OBDb unit name to an HA abbreviation."""
-    if not obdb_unit or obdb_unit in ("none", "None", ""):
+    if not obdb_unit or obdb_unit in _OBDB_UNITLESS:
         return None
     return OBDB_UNIT_MAP.get(obdb_unit, obdb_unit)
 
 
-def _translate_device_class(signal: dict[str, Any], fmt: dict[str, Any]) -> str | None:
-    """Map OBDb suggestedMetric to our device_class string."""
+def _translate_device_class(
+    signal: dict[str, Any], fmt: dict[str, Any], raw_unit: str = ""
+) -> str | None:
+    """Map OBDb suggestedMetric or unit to our device_class string."""
     if "map" in fmt:
         return None  # enumerations have no device_class
     suggested = signal.get("suggestedMetric", "")
@@ -278,12 +462,12 @@ def _translate_device_class(signal: dict[str, Any], fmt: dict[str, Any]) -> str 
         if mapped:
             return mapped
     # Fall back to unit-based heuristic.
-    unit = signal.get("unit", "")
-    if unit == "volts":
+    unit = raw_unit or signal.get("unit", "")
+    if unit in ("volts", "millivolts", "kilovolts"):
         return "voltage"
-    if unit in ("amps", "milliamps"):
+    if unit in ("amps", "milliamps", "kiloamps"):
         return "current"
-    if unit in ("celsius", "fahrenheit"):
+    if unit in ("celsius", "fahrenheit", "kelvin"):
         return "temperature"
     if unit in ("kilometers", "miles"):
         return "distance"
@@ -293,7 +477,7 @@ def _translate_device_class(signal: dict[str, Any], fmt: dict[str, Any]) -> str 
         return "battery"
     if unit == "kilowattHours":
         return "energy"
-    if unit in ("kilowatts", "watts"):
+    if unit in ("kilowatts", "watts", "milliwatts"):
         return "power"
     return None
 
@@ -338,32 +522,36 @@ def _year_matches_matrix(signal: dict[str, Any], year: int) -> bool:
 
 
 def _year_matches_repo(repo_cmd: dict[str, Any], year: int) -> bool:
-    """Check if a year falls within the repo command's dbgfilter."""
-    dbgfilter = repo_cmd.get("dbgfilter")
-    if not dbgfilter or not isinstance(dbgfilter, dict):
+    """Check if a year matches the repo command's ``filter`` specification."""
+    cmd_filter = repo_cmd.get("filter")
+    if not cmd_filter or not isinstance(cmd_filter, dict):
         return True
-    years_list = dbgfilter.get("years")
-    if years_list and isinstance(years_list, list) and year in years_list:
+    years_list = cmd_filter.get("years")
+    if isinstance(years_list, list) and year in years_list:
         return True
-    from_year = dbgfilter.get("from")
-    to_year = dbgfilter.get("to")
-    if from_year is not None and year < from_year:
-        return False
-    if to_year is not None and year > to_year:
-        return False
-    return True
+    from_year = _strict_int(cmd_filter.get("from"))
+    to_year = _strict_int(cmd_filter.get("to"))
+    if from_year is not None and to_year is not None:
+        if from_year < to_year:
+            return from_year <= year <= to_year
+        return year >= from_year or year <= to_year
+    if to_year is not None:
+        return year <= to_year
+    if from_year is not None:
+        return year >= from_year
+    return False
 
 
 def _extract_model_years(
     signal: dict[str, Any], repo_cmd: dict[str, Any]
 ) -> list[int] | None:
-    """Extract model_years from matrix signal or repo dbgfilter."""
+    """Extract model_years from legacy matrix signal or repo filter."""
     model_years = signal.get("modelYears")
     if model_years and isinstance(model_years, list):
         return [int(y) for y in model_years if isinstance(y, int)]
-    dbgfilter = repo_cmd.get("dbgfilter") if repo_cmd else None
-    if dbgfilter and isinstance(dbgfilter, dict):
-        years = dbgfilter.get("years")
+    cmd_filter = repo_cmd.get("filter") if repo_cmd else None
+    if cmd_filter and isinstance(cmd_filter, dict):
+        years = cmd_filter.get("years")
         if years and isinstance(years, list):
             return [int(y) for y in years if isinstance(y, int)]
     return None

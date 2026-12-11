@@ -1,8 +1,10 @@
-"""End-to-end test: fetch the live OBDb ``matrix_data.json``.
+"""End-to-end test: fetch the live OBDb catalog and vehicle signalsets from GitHub.
 
-Verify every vehicle's signals parse without error. This test is
-**ignored** by default (marked ``@pytest.mark.network``) because it
-requires network access to obdb.community. Run it with:
+Verifies the OBDb GitHub organization catalog parses cleanly and that a
+diverse sample of per-vehicle ``signalsets/v3/default.json`` profiles
+import and pass ``validate_fmt()`` without error. This test is **ignored**
+by default (marked ``@pytest.mark.network``) because it requires network
+access to GitHub. Run it with:
 
     pytest tests/test_obdb_matrix_live.py -m network
 
@@ -17,7 +19,12 @@ import logging
 import aiohttp
 import pytest
 
-from elm327_obdii import OBDB_MATRIX_URL, import_obdb_profile
+from elm327_obdii import (
+    fetch_obdb_matrix,
+    fetch_obdb_repo_default_json,
+    fetch_obdb_vehicles,
+    import_obdb_profile,
+)
 from elm327_obdii._core.fmt_evaluator import validate_fmt
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,52 +32,83 @@ _LOGGER = logging.getLogger(__name__)
 network = pytest.mark.network
 run_network = pytest.mark.skipif(
     "not config.getoption('--run-network')",
-    reason="needs --run-network to hit obdb.community",
+    reason="needs --run-network to hit GitHub",
 )
+
+# Representative vehicles spanning EVs, hybrids, ICE, multi-word makes,
+# and model names with punctuation.
+_SAMPLE_VEHICLES: list[tuple[str, str]] = [
+    ("Alfa Romeo", "Giulia"),
+    ("Audi", "e-tron"),
+    ("BMW", "i3"),
+    ("BYD", "Atto-3"),
+    ("Chevrolet", "Bolt-EV"),
+    ("Ford", "F-150"),
+    ("Ford", "Mustang-Mach-E"),
+    ("Honda", "Civic"),
+    ("Hyundai", "IONIQ-5"),
+    ("Hyundai", "Kona-Electric"),
+    ("Jeep", "Wrangler"),
+    ("Kia", "EV6"),
+    ("Kia", "Niro-EV"),
+    ("Land Rover", "Defender"),
+    ("Mazda", "CX-5"),
+    ("Mercedes-Benz", "C-Class"),
+    ("Nissan", "Leaf"),
+    ("Polestar", "2"),
+    ("Porsche", "Taycan"),
+    ("Subaru", "Outback"),
+    ("Toyota", "Camry"),
+    ("Toyota", "Prius"),
+    ("Toyota", "RAV4"),
+    ("Volkswagen", "e-Golf"),
+    ("Volkswagen", "ID.4"),
+]
 
 
 @network
 @run_network
 def test_fetch_and_parse_all_obdb_vehicles() -> None:
-    """Fetch matrix_data.json and parse every vehicle's signals.
+    """Fetch a diverse set of OBDb repo signalsets and validate every fmt.
 
     This test:
-      1. Downloads OBDB_MATRIX_URL (4.5 MB, ~11,756 signals).
-      2. Groups signals by (make, model).
-      3. Runs ``import_obdb_profile()`` on each vehicle.
-      4. Validates every translated fmt.
-      5. Asserts at least 100 vehicles parsed (regression guard).
+      1. Concurrently downloads ``signalsets/v3/default.json`` for each
+         sample vehicle from ``raw.githubusercontent.com/OBDb``.
+      2. Runs ``import_obdb_profile()`` on each vehicle.
+      3. Validates every translated ``fmt`` via ``validate_fmt()``.
+      4. Asserts every sampled vehicle parsed with custom PIDs and zero errors.
     """
 
-    async def _fetch() -> list:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(OBDB_MATRIX_URL) as resp,
-        ):
-            assert resp.status == 200, f"HTTP {resp.status}"
-            return await resp.json(content_type=None)
+    async def _fetch_all() -> list[tuple[str, str, dict | None]]:
+        async with aiohttp.ClientSession() as session:
+            results = await asyncio.gather(
+                *(
+                    fetch_obdb_repo_default_json(session, make, model)
+                    for make, model in _SAMPLE_VEHICLES
+                )
+            )
+        return [
+            (make, model, repo_default)
+            for (make, model), repo_default in zip(
+                _SAMPLE_VEHICLES, results, strict=True
+            )
+        ]
 
-    data = asyncio.run(_fetch())
-    assert isinstance(data, list), "Top-level JSON is not a list"
-    assert len(data) > 5000, f"Expected ~11k signals, got {len(data)}"
-
-    # Group by (make, model)
-    grouped: dict[tuple[str, str], list[dict]] = {}
-    for signal in data:
-        if not isinstance(signal, dict):
-            continue
-        make = signal.get("make", "")
-        model = signal.get("model", "")
-        if not make or not model or make == "SAEJ1979":
-            continue
-        grouped.setdefault((make, model), []).append(signal)
-
+    fetched = asyncio.run(_fetch_all())
     parsed_count = 0
     errors: list[str] = []
 
-    for (make, model), signals in grouped.items():
+    for make, model, repo_default in fetched:
+        if repo_default is None:
+            errors.append(f"{make} {model}: failed to fetch default.json")
+            continue
         try:
-            profile = import_obdb_profile(signals)
+            profile = import_obdb_profile(
+                repo_default=repo_default, make=make, model=model
+            )
+            if not profile.custom_pids:
+                errors.append(f"{make} {model}: imported 0 custom PIDs")
+                continue
             for pid in profile.custom_pids:
                 try:
                     validate_fmt(pid.fmt)
@@ -83,14 +121,14 @@ def test_fetch_and_parse_all_obdb_vehicles() -> None:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{make} {model}: import raised {type(exc).__name__}: {exc}")
 
-    assert parsed_count >= 100, (
-        f"Only parsed {parsed_count} of {len(grouped)} vehicles - "
+    assert parsed_count >= len(_SAMPLE_VEHICLES) - 2, (
+        f"Only parsed {parsed_count} of {len(_SAMPLE_VEHICLES)} sample vehicles - "
         f"check the importer against the latest OBDb schema"
     )
 
     if errors:
         pytest.fail(
-            f"{len(errors)} errors across {len(grouped)} vehicles:\n"
+            f"{len(errors)} errors across {len(_SAMPLE_VEHICLES)} vehicles:\n"
             + "\n".join(f"  - {e}" for e in errors[:20])
             + (f"\n  ... and {len(errors) - 20} more" if len(errors) > 20 else "")
         )
@@ -99,22 +137,35 @@ def test_fetch_and_parse_all_obdb_vehicles() -> None:
 @network
 @run_network
 def test_obdb_matrix_shape_stable() -> None:
-    """Sanity-check the top-level shape of matrix_data.json."""
+    """Sanity-check the OBDb GitHub vehicle catalog and compat matrix wrapper."""
 
-    async def _fetch() -> list:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(OBDB_MATRIX_URL) as resp,
-        ):
-            assert resp.status == 200
-            return await resp.json(content_type=None)
+    async def _fetch() -> tuple[
+        dict[tuple[str, str], str], dict[tuple[str, str], list]
+    ]:
+        async with aiohttp.ClientSession() as session:
+            vehicles = await fetch_obdb_vehicles(session)
+            matrix = await fetch_obdb_matrix(session)
+            return vehicles, matrix
 
-    data = asyncio.run(_fetch())
-    assert isinstance(data, list)
-    assert len(data) > 0
+    vehicles, matrix = asyncio.run(_fetch())
+    assert len(vehicles) >= 500, f"Expected 500+ OBDb vehicles, got {len(vehicles)}"
+    assert set(matrix.keys()) == set(vehicles.keys())
 
-    first = data[0]
-    assert "fmt" in first, "First signal missing 'fmt'"
-    assert "cmd" in first, "First signal missing 'cmd'"
-    assert "make" in first, "First signal missing 'make'"
-    assert "model" in first, "First signal missing 'model'"
+    # Spot-check well-known models including multi-word makes and dotted model names.
+    for expected in (
+        ("Volkswagen", "e-Golf"),
+        ("Volkswagen", "ID.4"),
+        ("Toyota", "Prius"),
+        ("Hyundai", "IONIQ-5"),
+        ("Kia", "EV6"),
+        ("Mercedes-Benz", "C-Class"),
+        ("Alfa Romeo", "Giulia"),
+    ):
+        assert expected in vehicles, f"Expected {expected} in OBDb vehicle catalog"
+
+    # Non-vehicle repos must be filtered out.
+    for make, model in vehicles:
+        assert not make.startswith(".")
+        assert make != "SAEJ1979"
+        assert model != ""
+        assert not vehicles[(make, model)].endswith(".obdb.community")

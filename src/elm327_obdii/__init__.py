@@ -20,9 +20,10 @@ Schema / types:
 
 Profile management:
     :func:`fetch_wican_profiles`, :func:`import_wican_profile`,
-    :func:`fetch_obdb_matrix`, :func:`fetch_obdb_repo_default_json`,
-    :func:`import_obdb_profile`,
-    :data:`OBDB_MATRIX_URL`
+    :func:`fetch_obdb_vehicles`, :func:`fetch_obdb_matrix`,
+    :func:`fetch_obdb_repo_default_json`, :func:`parse_obdb_repo_name`,
+    :func:`extract_obdb_model_years`, :func:`import_obdb_profile`,
+    :data:`OBDB_REPOS_URL`, :data:`OBDB_REPO_DEFAULT_URL`
 
 Config-flow UI helpers (produce plain dicts, no HA coupling):
     :func:`is_hex`, :func:`as_float`,
@@ -68,18 +69,22 @@ from .forms import (
 from .polling import Poller, PollerConfig, PollingState, PollResult
 from .probing import ConnectionTestResult, async_get_characteristics, probe_adapter
 from .profiles.fetch import (
-    OBDB_MATRIX_URL,
+    OBDB_REPO_DEFAULT_URL,
+    OBDB_REPOS_URL,
     WICAN_PROFILES_URL,
     fetch_obdb_matrix,
     fetch_obdb_repo_default_json,
+    fetch_obdb_vehicles,
     fetch_wican_profiles,
+    parse_obdb_repo_name,
 )
-from .profiles.obdb import import_obdb_profile
+from .profiles.obdb import extract_obdb_model_years, import_obdb_profile
 from .profiles.wican import import_wican_profile
 from .transport_ble import TransportBLE, TransportError
 
 __all__ = [
-    "OBDB_MATRIX_URL",
+    "OBDB_REPOS_URL",
+    "OBDB_REPO_DEFAULT_URL",
     "RECOMMENDED_DEFAULTS",
     "WICAN_PROFILES_URL",
     "ConnectionTestResult",
@@ -97,8 +102,10 @@ __all__ = [
     "async_get_characteristics",
     "empty_form_defaults",
     "evaluate_fmt",
+    "extract_obdb_model_years",
     "fetch_obdb_matrix",
     "fetch_obdb_repo_default_json",
+    "fetch_obdb_vehicles",
     "fetch_wican_profiles",
     "format_sensor_value",
     "get_list_of_units",
@@ -107,6 +114,7 @@ __all__ = [
     "import_wican_profile",
     "is_hex",
     "make_fmt_evaluator",
+    "parse_obdb_repo_name",
     "pid_to_form_defaults",
     "probe_adapter",
     "propose_device_class",

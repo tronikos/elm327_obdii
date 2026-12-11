@@ -25,4 +25,6 @@ jobs:
           python -m pip install -e ".[test]"
 
       - name: Run network tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: pytest --run-network

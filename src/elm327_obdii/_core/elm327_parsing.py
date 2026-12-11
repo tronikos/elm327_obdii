@@ -45,9 +45,9 @@ _HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
 _VOLTAGE_RE = re.compile(r"(?<!\d)(\d{1,2}\.\d{1,3})(?!\d)")
 
 
-def _extract_frames(raw_response: bytes) -> list[list[int]]:
-    """Parse an ELM327 raw text response into per-frame byte lists (header stripped)."""
-    frames: list[list[int]] = []
+def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
+    """Parse an ELM327 raw text response into ``(can_header, byte_list)`` frames."""
+    frames: list[tuple[str, list[int]]] = []
     try:
         raw_str = raw_response.decode("utf-8", errors="ignore")
         lines = [
@@ -86,18 +86,24 @@ def _extract_frames(raw_response: bytes) -> list[list[int]]:
                     header_len = 3
                 if len(token) > header_len:
                     payload = token[header_len:]
-                    parts = [token[:header_len]] + [
-                        payload[i : i + 2]
-                        for i in range(0, len(payload) - (len(payload) % 2), 2)
-                    ]
                     if len(payload) % 2:
+                        # Valid CAN frames carry whole bytes (3+2k chars for
+                        # 11-bit, 8+2k for 29-bit). An odd payload length
+                        # typically indicates an echoed OBD-II command line
+                        # (e.g. "22E003" with ATE1 enabled); skip it.
                         _LOGGER.debug(
-                            "Odd trailing nibble in spaces-off frame: %r", token
+                            "Odd trailing nibble in spaces-off line, skipping: %r",
+                            token,
                         )
+                        continue
+                    parts = [token[:header_len]] + [
+                        payload[i : i + 2] for i in range(0, len(payload), 2)
+                    ]
 
             if len(parts) > 1:
-                # First word is the CAN header (e.g., '7E8'). Skip it -
-                # the frame is data bytes only (PCI + echoes + payload).
+                # First word is the CAN header (e.g., '7E8'). Keep it as the
+                # frame label; the frame body is data bytes only (PCI + echoes + payload).
+                header = parts[0].upper()
                 frame: list[int] = []
                 for part in parts[1:]:
                     try:
@@ -105,11 +111,16 @@ def _extract_frames(raw_response: bytes) -> list[list[int]]:
                     except ValueError:
                         _LOGGER.debug("Non-hex token in frame, skipping: %r", part)
                 if frame:
-                    frames.append(frame)
+                    frames.append((header, frame))
 
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Could not extract frames: %s", err)
     return frames
+
+
+def _extract_frames(raw_response: bytes) -> list[list[int]]:
+    """Parse an ELM327 raw text response into per-frame byte lists (header stripped)."""
+    return [frame for _, frame in _extract_labeled_frames(raw_response)]
 
 
 def extract_dirty_array(raw_response: bytes) -> list[int]:
@@ -136,7 +147,50 @@ def extract_dirty_array(raw_response: bytes) -> list[int]:
     return [b for frame in _extract_frames(raw_response) for b in frame]
 
 
-def extract_clean_payload(raw_response: bytes, mode: str) -> list[int]:
+def _expected_pid_bytes(mode_int: int, query: str | None) -> list[int]:
+    """Parse expected PID echo bytes from a hex query string."""
+    if not query:
+        return []
+    expected_chars = 4 if mode_int == 0x22 else 2
+    if len(query) < expected_chars:
+        return []
+    pid_hex = query[:expected_chars]
+    if not _HEX_RE.fullmatch(pid_hex):
+        return []
+    return list(bytes.fromhex(pid_hex))
+
+
+def _matches_response_start(
+    frame: list[int],
+    expected_echo: int,
+    expected_pid: list[int],
+    *,
+    require_pid: bool,
+) -> bool:
+    """Return True if ``frame`` starts a response matching the mode (and optional PID)."""
+    # ISO 15765-2 First Frame: PCI 0x10..0x1F, length low byte at [1], mode echo at [2]
+    if len(frame) >= 3 and 0x10 <= frame[0] <= 0x1F and frame[2] == expected_echo:
+        if require_pid and expected_pid:
+            return frame[3 : 3 + len(expected_pid)] == expected_pid
+        return True
+    # Single Frame: PCI 0x00..0x0F, mode echo (or 0x7F negative response) at [1]
+    if len(frame) >= 2 and frame[0] <= 0x0F:
+        if frame[1] == expected_echo:
+            if require_pid and expected_pid:
+                return frame[2 : 2 + len(expected_pid)] == expected_pid
+            return True
+        if not require_pid and frame[1] == 0x7F:
+            return True
+    return False
+
+
+def extract_clean_payload(
+    raw_response: bytes,
+    mode: str,
+    *,
+    query: str | None = None,
+    can_filter: str | None = None,
+) -> list[int]:
     """Parse an ELM327 raw response into the clean payload (data bytes only).
 
     Strips the CAN header, PCI byte (including ISO 15765-2 First Frame
@@ -158,13 +212,26 @@ def extract_clean_payload(raw_response: bytes, mode: str) -> list[int]:
         Mode 22: 2-byte PID echo → strip 4 bytes (PCI + mode + PIDhi + PIDlo)
         Other:   strip 3 bytes (conservative default)
 
+    Skips leading echoed commands, orphan consecutive frames (``0x20..0x2F``)
+    left over from an earlier transfer, and interleaved frames from other
+    ECUs. When ``query`` is provided, prefers a frame whose PID echo matches
+    the requested PID (skipping stale responses from earlier queries). When
+    ``can_filter`` is provided and matching frames are present, restricts
+    parsing to that CAN receive header.
+
     Returns an empty list on UDS negative responses (service ``0x7F``).
     Falls back to the dirty array (minus the PCI byte) if the mode
     echo doesn't match — degrades gracefully on malformed responses.
     """
-    frames = _extract_frames(raw_response)
-    if not frames:
+    labeled = _extract_labeled_frames(raw_response)
+    if not labeled:
         return []
+
+    if can_filter:
+        filter_upper = can_filter.upper()
+        filtered = [(hdr, fr) for hdr, fr in labeled if hdr == filter_upper]
+        if filtered:
+            labeled = filtered
 
     # Expect the mode echo byte to be (0x40 + mode_int).
     try:
@@ -173,31 +240,76 @@ def extract_clean_payload(raw_response: bytes, mode: str) -> list[int]:
         mode_int = 0
 
     expected_echo = 0x40 + mode_int
+    expected_pid = _expected_pid_bytes(mode_int, query)
+
+    # Locate the starting frame of the response, skipping leading echoed
+    # commands, orphan consecutive frames, or stale replies for other PIDs.
+    start_idx: int | None = None
+    if expected_pid:
+        for idx, (_, fr) in enumerate(labeled):
+            if _matches_response_start(
+                fr, expected_echo, expected_pid, require_pid=True
+            ):
+                start_idx = idx
+                break
+    if start_idx is None:
+        for idx, (_, fr) in enumerate(labeled):
+            if _matches_response_start(
+                fr, expected_echo, expected_pid, require_pid=False
+            ):
+                start_idx = idx
+                break
+    if start_idx is not None:
+        labeled = labeled[start_idx:]
 
     # Reassemble ISO 15765-2 multi-frame responses (First Frame PCI 0x10..0x1F
     # with 12-bit length in bytes 0..1 and mode echo at byte 2, followed by
-    # Consecutive Frames with PCI 0x20..0x2F at byte 0).
-    first = frames[0]
+    # Consecutive Frames with PCI 0x20..0x2F at byte 0 from the same CAN ID).
+    ff_hdr, first = labeled[0]
     if (
         len(first) >= 3
         and 0x10 <= first[0] <= 0x1F
         and (
-            (len(frames) > 1 and bool(frames[1]) and 0x20 <= frames[1][0] <= 0x2F)
+            any(
+                hdr == ff_hdr and bool(fr) and 0x20 <= fr[0] <= 0x2F
+                for hdr, fr in labeled[1:]
+            )
             or (first[1] != expected_echo and first[2] == expected_echo)
         )
     ):
         total_len = ((first[0] & 0x0F) << 8) | first[1]
         reassembled: list[int] = list(first[2:])
-        for cf in frames[1:]:
+        for hdr, cf in labeled[1:]:
+            if hdr != ff_hdr:
+                continue
             if cf and 0x20 <= cf[0] <= 0x2F:
                 reassembled.extend(cf[1:])
+                if total_len > 0 and len(reassembled) >= total_len:
+                    break
+            elif (
+                len(cf) >= 3
+                and 0x10 <= cf[0] <= 0x1F
+                and cf[2] == expected_echo
+                and (not expected_pid or cf[3 : 3 + len(expected_pid)] == expected_pid)
+            ):
+                # Previous multi-frame transfer was truncated/aborted and a
+                # fresh First Frame for the same response started; restart.
+                total_len = ((cf[0] & 0x0F) << 8) | cf[1]
+                reassembled = list(cf[2:])
             else:
-                reassembled.extend(cf)
+                break
         if total_len > 0:
             reassembled = reassembled[:total_len]
         dirty = [total_len, *reassembled]
+    elif (
+        start_idx is not None
+        and len(first) >= 2
+        and first[0] <= 0x0F
+        and first[1] in (expected_echo, 0x7F)
+    ):
+        dirty = list(first)
     else:
-        dirty = [b for frame in frames for b in frame]
+        dirty = [b for _, frame in labeled for b in frame]
 
     if len(dirty) >= 2 and dirty[1] == expected_echo:
         if mode_int in (0x01, 0x02, 0x09):

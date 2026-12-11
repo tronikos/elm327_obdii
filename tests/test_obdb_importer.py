@@ -5,10 +5,20 @@ with the structured ``fmt`` dict. OBDb's ``fmt`` maps directly to our
 internal representation with no translation loss.
 """
 
+from typing import Self
+from unittest.mock import MagicMock
+
 import pytest
 
-from elm327_obdii import import_obdb_profile
+from elm327_obdii import (
+    extract_obdb_model_years,
+    fetch_obdb_matrix,
+    fetch_obdb_vehicles,
+    import_obdb_profile,
+    parse_obdb_repo_name,
+)
 from elm327_obdii._core.schema import ProfileConfig
+from elm327_obdii.profiles.obdb import ObdbImporter
 
 
 def _egolf_voltage_signal() -> dict:
@@ -416,3 +426,228 @@ class TestRepoIntegration:
         profile = import_obdb_profile([matrix_signal], repo_default=repo_default)
         assert profile.custom_pids[0].init_extra is not None
         assert "ATFCSM1" in profile.custom_pids[0].init_extra
+
+    def test_direct_import_from_repo_default(self) -> None:
+        """Importing directly from repo_default extracts signals, fmt.unit, rax, and fcm1."""
+        repo_default = {
+            "commands": [
+                {
+                    "hdr": "7E5",
+                    "rax": "7ED",
+                    "fcm1": True,
+                    "cmd": {"22": "1E3B"},
+                    "signals": [
+                        {
+                            "id": "EGOLF_HVBAT_VOLTS",
+                            "path": "Battery",
+                            "fmt": {
+                                "len": 16,
+                                "div": 4,
+                                "max": 1000,
+                                "unit": "volts",
+                            },
+                            "name": "HV battery voltage",
+                        }
+                    ],
+                }
+            ]
+        }
+        profile = import_obdb_profile(
+            repo_default=repo_default, make="Volkswagen", model="e-Golf"
+        )
+        assert len(profile.custom_pids) == 1
+        pid = profile.custom_pids[0]
+        assert pid.id == "EGOLF_HVBAT_VOLTS"
+        assert pid.can_header == "7E5"
+        assert pid.can_filter == "7ED"
+        assert pid.init_extra == "ATFCSM1"
+        assert pid.unit == "V"
+        assert pid.device_class == "voltage"
+        assert pid.fmt["min"] == 0
+        assert pid.source == "import:obdb:Volkswagen:e-Golf"
+
+    def test_empty_matrix_signals_falls_back_to_repo_default(self) -> None:
+        """Passing empty matrix_signals with repo_default still imports all repo signals."""
+        repo_default = {
+            "commands": [
+                {
+                    "hdr": "7E5",
+                    "rax": "7ED",
+                    "cmd": {"22": "028C"},
+                    "signals": [
+                        {
+                            "id": "EGOLF_HVBAT_SOC",
+                            "name": "HV battery charge",
+                            "fmt": {"len": 8, "max": 100, "unit": "percent"},
+                        }
+                    ],
+                }
+            ]
+        }
+        profile = import_obdb_profile([], repo_default=repo_default)
+        assert len(profile.custom_pids) == 1
+        assert profile.custom_pids[0].id == "EGOLF_HVBAT_SOC"
+        assert profile.custom_pids[0].unit == "%"
+        assert profile.custom_pids[0].source == "import:obdb"
+
+    def test_repo_filter_year_matching(self) -> None:
+        """Repo filter supports from, to, inclusive range, split range, and years."""
+        repo_default = {
+            "commands": [
+                {
+                    "hdr": "700",
+                    "cmd": {"22": "0001"},
+                    "filter": {"from": 2020},
+                    "signals": [{"id": "FROM_ONLY", "name": "A", "fmt": {"len": 8}}],
+                },
+                {
+                    "hdr": "700",
+                    "cmd": {"22": "0002"},
+                    "filter": {"from": 2016, "to": 2019},
+                    "signals": [{"id": "RANGE", "name": "B", "fmt": {"len": 8}}],
+                },
+                {
+                    "hdr": "700",
+                    "cmd": {"22": "0003"},
+                    "filter": {"to": 2015, "from": 2023},
+                    "signals": [{"id": "SPLIT", "name": "C", "fmt": {"len": 8}}],
+                },
+                {
+                    "hdr": "700",
+                    "cmd": {"22": "0004"},
+                    "dbgfilter": {"to": 2015, "from": 2020},
+                    "signals": [
+                        {"id": "DBGFILTER_ONLY", "name": "D", "fmt": {"len": 8}}
+                    ],
+                },
+            ]
+        }
+        ids_2018 = {
+            p.id
+            for p in import_obdb_profile(
+                repo_default=repo_default, selected_year=2018
+            ).custom_pids
+        }
+        assert ids_2018 == {"RANGE", "DBGFILTER_ONLY"}
+
+        ids_2024 = {
+            p.id
+            for p in import_obdb_profile(
+                repo_default=repo_default, selected_year=2024
+            ).custom_pids
+        }
+        assert ids_2024 == {"FROM_ONLY", "SPLIT", "DBGFILTER_ONLY"}
+
+        assert extract_obdb_model_years(repo_default) == [
+            2015,
+            2016,
+            2017,
+            2018,
+            2019,
+            2020,
+            2023,
+        ]
+
+    def test_obdb_importer_handles_repo_dict(self) -> None:
+        """ObdbImporter accepts both repo default.json dicts and legacy signal lists."""
+        importer = ObdbImporter()
+        repo_default = {
+            "commands": [
+                {
+                    "hdr": "7E5",
+                    "cmd": {"22": "028C"},
+                    "signals": [{"id": "SOC", "name": "SOC", "fmt": {"len": 8}}],
+                }
+            ]
+        }
+        assert importer.can_handle(repo_default) is True
+        assert importer.can_handle([_egolf_voltage_signal()]) is True
+        assert importer.can_handle({"cars": []}) is False
+        profile = importer.import_profile(repo_default)
+        assert [p.id for p in profile.custom_pids] == ["SOC"]
+
+
+class TestObdbRepoCatalog:
+    """Parsing and fetching the OBDb vehicle list from GitHub."""
+
+    @pytest.mark.parametrize(
+        ("repo_name", "expected"),
+        [
+            ("Volkswagen-e-Golf", ("Volkswagen", "e-Golf")),
+            ("Volkswagen-ID.4", ("Volkswagen", "ID.4")),
+            ("Hyundai-IONIQ-5", ("Hyundai", "IONIQ-5")),
+            ("Alfa-Romeo-Giulia", ("Alfa Romeo", "Giulia")),
+            ("Aston-Martin-Vantage", ("Aston Martin", "Vantage")),
+            ("Land-Rover-Range-Rover", ("Land Rover", "Range-Rover")),
+            ("Mercedes-Benz-C-Class", ("Mercedes-Benz", "C-Class")),
+            ("Rolls-Royce", ("Rolls-Royce", "")),
+            ("Toyota", ("Toyota", "")),
+            (".github", None),
+            (".meta", None),
+            (".schemas", None),
+            ("SAEJ1979", None),
+            ("vscode-obdb", None),
+            ("editor.obdb.community", None),
+        ],
+    )
+    def test_parse_obdb_repo_name(
+        self, repo_name: str, expected: tuple[str, str] | None
+    ) -> None:
+        """Repo names split accurately into (make, model) or None for non-vehicles."""
+        assert parse_obdb_repo_name(repo_name) == expected
+
+    async def test_fetch_obdb_vehicles_paginates_and_normalizes(self) -> None:
+        """fetch_obdb_vehicles paginates via Link header and normalizes makes."""
+        page1_data = [
+            {"name": ".github", "archived": False},
+            {"name": "SAEJ1979", "archived": False},
+            {"name": "Fiat", "archived": False},
+            {"name": "FIAT-500", "archived": False},
+            {"name": "Fiat-Punto", "archived": False},
+            {"name": "MINI-JCW", "archived": True},
+        ]
+        page2_data = [
+            {"name": "Volkswagen-e-Golf", "archived": False},
+            {"name": "Mercedes-Benz-C-Class", "archived": False},
+            {"name": "editor.obdb.community", "archived": False},
+        ]
+
+        class _FakeResp:
+            def __init__(self, data: list, headers: dict[str, str]) -> None:
+                self.status = 200
+                self._data = data
+                self.headers = headers
+
+            async def json(self, content_type: object = None) -> list:
+                return self._data
+
+            async def __aenter__(self) -> Self:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        def _fake_get(url: str, **_kwargs: object) -> _FakeResp:
+            if "&page=1" in url or "?page=1" in url:
+                return _FakeResp(
+                    page1_data,
+                    {
+                        "Link": '<https://api.github.com/orgs/OBDb/repos?per_page=100&page=2>; rel="last"'
+                    },
+                )
+            return _FakeResp(page2_data, {})
+
+        session = MagicMock()
+        session.get.side_effect = _fake_get
+
+        vehicles = await fetch_obdb_vehicles(session, token="test-token")
+        assert vehicles == {
+            ("Fiat", "500"): "FIAT-500",
+            ("Fiat", "Punto"): "Fiat-Punto",
+            ("Mercedes-Benz", "C-Class"): "Mercedes-Benz-C-Class",
+            ("Volkswagen", "e-Golf"): "Volkswagen-e-Golf",
+        }
+
+        matrix = await fetch_obdb_matrix(session, token="test-token")
+        assert set(matrix.keys()) == set(vehicles.keys())
+        assert all(v == [] for v in matrix.values())

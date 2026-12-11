@@ -19,7 +19,7 @@ This library is used by the [ELM327 OBD-II BLE integration in Home Assistant](ht
 
 The library fetches vehicle profile data at runtime from:
 
-- [OBDb](https://obdb.community) — community-maintained database of 160+ vehicle models with 11,000+ signal definitions. Licensed under [CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+- [OBDb](https://github.com/OBDb) — community-maintained database of 800+ vehicle models by OBDb contributors. Licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 - [WiCAN](https://github.com/meatpiHQ/wican-fw) — meatpiHQ/wican-fw repository with 77 vehicle profiles. Licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html).
 
 The fetched profile data is subject to those licenses. The library code itself is Apache 2.0 and does not distribute any profile data.
@@ -96,8 +96,8 @@ CLI launches an interactive setup wizard:
    - `None` — standard Mode 01 PIDs only (`RECOMMENDED_DEFAULTS`).
    - `WiCAN` — fetches the upstream `vehicle_profiles.json` and lets you
      pick a car model.
-   - `OBDb` — fetches the OBDb matrix, then walks you through
-     make → model → year selection.
+   - `OBDb` — fetches the OBDb vehicle list from GitHub, then walks you
+     through make → model → year selection.
 4. **Probe** the adapter to confirm AT RV works and to discover the BLE
    GATT UUIDs (falls back to dynamic discovery if the defaults don't match).
 5. **Save** the config (address, UUIDs, voltage thresholds, profile) to

@@ -40,8 +40,9 @@ from . import (
     PollingState,
     PollResult,
     ProfileConfig,
-    fetch_obdb_matrix,
+    extract_obdb_model_years,
     fetch_obdb_repo_default_json,
+    fetch_obdb_vehicles,
     fetch_wican_profiles,
     format_sensor_value,
     import_obdb_profile,
@@ -311,47 +312,43 @@ async def _pick_wican_profile() -> ProfileConfig:
 
 
 async def _pick_obdb_profile() -> ProfileConfig:
-    """Fetch OBDb matrix, walk make -> model -> year, return a ProfileConfig."""
-    print("\nFetching OBDb matrix (this can take a few seconds)...")
+    """Fetch OBDb vehicle list from GitHub, walk make -> model -> year."""
+    print("\nFetching OBDb vehicle list from GitHub...")
     async with aiohttp.ClientSession() as session:
-        matrix = await fetch_obdb_matrix(session)
-    if not matrix:
-        print("  OBDb matrix unavailable; using recommended defaults.")
+        vehicles = await fetch_obdb_vehicles(session)
+    if not vehicles:
+        print("  OBDb catalog unavailable; using recommended defaults.")
         return ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS))
 
-    makes = sorted({make for make, _ in matrix})
+    makes = sorted({make for make, _ in vehicles})
     print(f"\nAvailable makes ({len(makes)}):")
     for i, m in enumerate(makes, start=1):
         print(f"  {i}. {m}")
     n = _prompt_choice("Pick a make (number): ", len(makes))
     make = makes[n - 1]
 
-    models = sorted({m for mk, m in matrix if mk == make})
+    models = sorted({m for mk, m in vehicles if mk == make})
     print(f"\n{make} models ({len(models)}):")
     for i, m in enumerate(models, start=1):
         print(f"  {i}. {m}")
     n = _prompt_choice("Pick a model (number): ", len(models))
     model = models[n - 1]
-    signals = matrix[(make, model)]
-    print(f"\n{make} {model}: {len(signals)} signals in matrix.")
+    repo = vehicles[(make, model)]
 
-    # Collect candidate years from matrix signal modelYears.
-    years: set[int] = set()
-    for sig in signals:
-        my = sig.get("modelYears")
-        if isinstance(my, list) and my:
-            try:
-                if len(my) == 1:
-                    years.add(int(my[0]))
-                else:
-                    lo, hi = int(my[0]), int(my[-1])
-                    years.update(range(lo, hi + 1))
-            except (ValueError, TypeError):
-                continue
+    print(f"\nFetching OBDb signalset for {make} {model} ({repo})...")
+    async with aiohttp.ClientSession() as session:
+        repo_default = await fetch_obdb_repo_default_json(
+            session, make, model, repo=repo
+        )
+    if repo_default is None:
+        print("  OBDb signalset unavailable; using recommended defaults.")
+        return ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS))
+
+    # Collect candidate years from repo command filters.
+    sorted_years = extract_obdb_model_years(repo_default)
     selected_year: int | None = None
-    if years:
-        sorted_years = sorted(years)
-        print(f"\n{make} {model} model years (from matrix):")
+    if sorted_years:
+        print(f"\n{make} {model} model years:")
         for i, y in enumerate(sorted_years, start=1):
             print(f"  {i}. {y}")
         print(f"  {len(sorted_years) + 1}. All years (no filter)")
@@ -359,17 +356,12 @@ async def _pick_obdb_profile() -> ProfileConfig:
         if n <= len(sorted_years):
             selected_year = sorted_years[n - 1]
 
-    print(f"\nFetching OBDb repo for {make} {model}...")
-    async with aiohttp.ClientSession() as session:
-        repo_default = await fetch_obdb_repo_default_json(session, make, model)
-    if repo_default is None:
-        print("  (no per-vehicle repo default.json — matrix-only import)")
-
     try:
         profile = import_obdb_profile(
-            matrix_signals=signals,
             repo_default=repo_default,
             selected_year=selected_year,
+            make=make,
+            model=model,
         )
     except Exception as err:  # noqa: BLE001
         print(f"  Failed to import profile: {err}", file=sys.stderr)

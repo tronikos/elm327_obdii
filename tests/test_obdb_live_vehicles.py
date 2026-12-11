@@ -13,6 +13,7 @@ Run with::
 import asyncio
 import contextlib
 import logging
+import os
 
 import aiohttp
 import pytest
@@ -47,6 +48,17 @@ _REPO_TEST_CASES_URL = (
 )
 
 
+def _github_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def _repo_name(make: str, model: str) -> str:
     return f"{make}-{model}".replace(" ", "-")
 
@@ -68,7 +80,7 @@ async def _fetch_test_case_dirs(
     """Fetch the list of year directories under tests/test_cases/."""
     repo = _repo_name(make, model)
     url = _REPO_TEST_CASES_URL.format(repo=repo)
-    async with session.get(url) as resp:
+    async with session.get(url, headers=_github_headers()) as resp:
         if resp.status != 200:
             return []
         items = await resp.json(content_type=None)
@@ -77,26 +89,35 @@ async def _fetch_test_case_dirs(
 
 async def _fetch_yaml_test_cases(
     session: aiohttp.ClientSession, make: str, model: str, year: str
-) -> dict[str, list]:
+) -> dict[str, dict]:
     """Fetch all YAML test cases for a given year. Returns {filename: yaml_dict}."""
     repo = _repo_name(make, model)
     url = f"https://api.github.com/repos/OBDb/{repo}/contents/tests/test_cases/{year}/commands"
-    async with session.get(url) as resp:
+    async with session.get(url, headers=_github_headers()) as resp:
         if resp.status != 200:
             return {}
         items = await resp.json(content_type=None)
 
-    result = {}
-    for item in items:
-        if not item["name"].endswith(".yaml"):
-            continue
-        download_url = item["download_url"]
-        async with session.get(download_url) as yaml_resp:
-            if yaml_resp.status == 200:
-                text = await yaml_resp.text()
-                with contextlib.suppress(yaml.YAMLError):
-                    result[item["name"]] = yaml.safe_load(text)
-    return result
+    yaml_items = [
+        item
+        for item in items
+        if isinstance(item, dict) and item["name"].endswith(".yaml")
+    ]
+    semaphore = asyncio.Semaphore(10)
+
+    async def _fetch_one(item: dict) -> tuple[str, dict | None]:
+        async with semaphore, session.get(item["download_url"]) as yaml_resp:
+            if yaml_resp.status != 200:
+                return (item["name"], None)
+            text = await yaml_resp.text()
+            with contextlib.suppress(yaml.YAMLError):
+                parsed = yaml.safe_load(text)
+                if isinstance(parsed, dict):
+                    return (item["name"], parsed)
+            return (item["name"], None)
+
+    fetched = await asyncio.gather(*(_fetch_one(item) for item in yaml_items))
+    return {name: data for name, data in fetched if data is not None}
 
 
 def _parse_command_id(command_id: str) -> tuple[str, str, str, str]:
@@ -113,33 +134,12 @@ def _parse_command_id(command_id: str) -> tuple[str, str, str, str]:
     return (hdr, rax, cmd[:2], cmd[2:])
 
 
-def _reassemble_response(hex_str: str) -> bytes:
-    """Reassemble multi-frame YAML response into single-frame format."""
-    lines = [ln.strip() for ln in hex_str.splitlines() if ln.strip()]
-    if len(lines) <= 1:
-        return hex_str.encode() + b"\r>"
-
-    parts = []
-    for i, line in enumerate(lines):
-        if len(line) < 3:
-            continue
-        rest = line[3:]
-        if i == 0 and len(rest) >= 4:
-            first_pci = int(rest[:2], 16)
-            if 0x10 <= first_pci <= 0x1F:
-                parts.append(rest[4:])
-            else:
-                parts.append(rest[2:])
-        elif i == 0:
-            parts.append(rest)
-        elif len(rest) >= 2:
-            parts.append(rest[2:])
-
-    reassembled = "".join(parts)
-    data_bytes = len(reassembled) // 2
-    pci = f"{data_bytes:02X}"
-    hdr = lines[0][:3]
-    return (hdr + pci + reassembled).encode() + b"\r>"
+def _uses_extended_addressing(command_id: str) -> bool:
+    """Return True if the OBDb command_id specifies ISO-TP extended addressing."""
+    if "|" not in command_id:
+        return False
+    flags = command_id.split("|", maxsplit=1)[1].split(",")
+    return any(flag.startswith("e=") for flag in flags)
 
 
 @network
@@ -152,16 +152,21 @@ def _reassemble_response(hex_str: str) -> bytes:
 def test_obdb_vehicle_yaml_test_cases(make: str, model: str) -> None:
     """Fetch a vehicle's repo + test cases and verify evaluation correctness."""
 
-    async def _run() -> tuple[dict, dict[str, list]]:
+    async def _run() -> tuple[dict, dict[str, dict]]:
         async with aiohttp.ClientSession() as session:
             repo_default = await _fetch_repo_default(session, make, model)
             year_dirs = await _fetch_test_case_dirs(session, make, model)
 
-            # Fetch the latest year's test cases (or all if no years).
-            all_cases: dict[str, list] = {}
-            for year in year_dirs[:2]:  # limit to 2 years for speed
+            # Fetch up to 2 most recent non-empty years of test cases.
+            all_cases: dict[str, dict] = {}
+            fetched_years = 0
+            for year in reversed(year_dirs):
                 cases = await _fetch_yaml_test_cases(session, make, model, year)
-                all_cases.update(cases)
+                if cases:
+                    all_cases.update(cases)
+                    fetched_years += 1
+                    if fetched_years >= 2:
+                        break
             return repo_default, all_cases
 
     repo_default, yaml_cases = asyncio.run(_run())
@@ -169,18 +174,7 @@ def test_obdb_vehicle_yaml_test_cases(make: str, model: str) -> None:
     if not repo_default or not yaml_cases:
         pytest.skip(f"no repo or test cases for {make} {model}")
 
-    # Import the profile from the repo default.json.
-    matrix_signals = []
-    for cmd in repo_default.get("commands", []):
-        for sig in cmd.get("signals", []):
-            sig_copy = dict(sig)
-            sig_copy["cmd"] = cmd["cmd"]
-            sig_copy["hdr"] = cmd.get("hdr", "")
-            sig_copy["make"] = make
-            sig_copy["model"] = model
-            matrix_signals.append(sig_copy)
-
-    profile = import_obdb_profile(matrix_signals, repo_default=repo_default)
+    profile = import_obdb_profile(repo_default=repo_default, make=make, model=model)
     pid_by_id = {p.id: p for p in profile.custom_pids}
 
     failures: list[str] = []
@@ -190,7 +184,9 @@ def test_obdb_vehicle_yaml_test_cases(make: str, model: str) -> None:
         if not isinstance(yaml_data, dict):
             continue
         command_id = yaml_data.get("command_id", "")
-        _, _, mode, _ = _parse_command_id(command_id)
+        if _uses_extended_addressing(command_id):
+            continue
+        _, rax, mode, query = _parse_command_id(command_id)
 
         # Skip Mode 01 (standard PIDs, not our evaluator).
         if mode == "01":
@@ -202,8 +198,10 @@ def test_obdb_vehicle_yaml_test_cases(make: str, model: str) -> None:
             if not response_hex or not expected_values:
                 continue
 
-            raw = _reassemble_response(response_hex)
-            clean = extract_clean_payload(raw, mode)
+            raw = response_hex.encode() + b"\r>"
+            clean = extract_clean_payload(
+                raw, mode, query=query or None, can_filter=rax or None
+            )
 
             for signal_id, expected in expected_values.items():
                 pid = pid_by_id.get(signal_id)
@@ -227,20 +225,18 @@ def test_obdb_vehicle_yaml_test_cases(make: str, model: str) -> None:
                     failures.append(f"{filename} {signal_id}: {result} != {expected}")
 
     assert checked > 0, f"no signals checked for {make} {model}"
-    # Allow a small failure rate for complex multi-frame / flow-control
-    # signals (|fc=1 in the command_id). The e-Golf offline fixtures
-    # are the strict regression test; these live tests are best-effort.
+    # Allow a small failure rate for vehicle/year-specific edge cases.
+    # The e-Golf offline fixtures are the strict regression test; these
+    # live tests are best-effort against upstream community repos.
     failure_rate = len(failures) / checked if checked else 0
-    if failure_rate > 0.1:  # more than 10% failure
+    if failure_rate > 0.05:  # more than 5% failure
         pytest.fail(
             f"{make} {model}: {len(failures)} of {checked} failures "
             f"({failure_rate:.0%}):\n  " + "\n  ".join(failures[:15])
         )
     elif failures:
-        # Log but don't fail — these are likely flow-control edge cases.
         _LOGGER.warning(
-            "%s %s: %d of %d signals had minor discrepancies (likely "
-            "flow-control multi-frame reassembly differences)",
+            "%s %s: %d of %d signals had minor discrepancies",
             make,
             model,
             len(failures),

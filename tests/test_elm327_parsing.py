@@ -295,3 +295,102 @@ class TestExtractCleanPayload:
             0xE7,
             0xF8,
         ]
+
+    def test_mode22_multiframe_with_echoed_command(self) -> None:
+        """An echoed ATE1 command line before a multi-frame response is skipped."""
+        raw = (
+            b"22E003\n74C100F62E003010203\n74C210405060708090A\n74C220B0CAAAAAAAAAA\r>"
+        )
+        assert extract_clean_payload(raw, "22", query="E003", can_filter="74C") == [
+            0x01,
+            0x02,
+            0x03,
+            0x04,
+            0x05,
+            0x06,
+            0x07,
+            0x08,
+            0x09,
+            0x0A,
+            0x0B,
+            0x0C,
+        ]
+
+    def test_mode22_multiframe_with_leading_orphan_cfs(self) -> None:
+        """Leading orphan consecutive frames before the First Frame are ignored."""
+        raw = (
+            b"7ED240000004343003B\n"
+            b"7ED2500020000000000\n"
+            b"7ED100A62E001112233\n"
+            b"7ED2144556677AAAAAA\r>"
+        )
+        assert extract_clean_payload(raw, "22", query="E001", can_filter="7ED") == [
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+            0x55,
+            0x66,
+            0x77,
+        ]
+
+    def test_mode22_multiframe_interleaved_ecus_filtered(self) -> None:
+        """Interleaved frames from other ECUs are ignored when can_filter is set."""
+        raw = (
+            b"7ED100B62E003C00000\n"
+            b"7ED210000000000AAAA\n"
+            b"7EB100A62E003AABBCC\n"
+            b"7EA100A62E003999999\n"
+            b"7EB21DDEEFF00AAAAAA\n"
+            b"7EA2188888888AAAAAA\r>"
+        )
+        assert extract_clean_payload(raw, "22", query="E003", can_filter="7EB") == [
+            0xAA,
+            0xBB,
+            0xCC,
+            0xDD,
+            0xEE,
+            0xFF,
+            0x00,
+        ]
+
+    def test_mode22_skips_stale_reply_for_other_pid(self) -> None:
+        """When query is provided, a preceding reply for another PID is skipped."""
+        raw = (
+            b"738100A62F1B1312E30\n"
+            b"73821302E3030AAAAAA\n"
+            b"738100A62F010123456\n"
+            b"73821789ABCDEAAAAAA\r>"
+        )
+        assert extract_clean_payload(raw, "22", query="F010", can_filter="738") == [
+            0x12,
+            0x34,
+            0x56,
+            0x78,
+            0x9A,
+            0xBC,
+            0xDE,
+        ]
+
+    def test_mode22_query_with_trailing_frame_count(self) -> None:
+        """An odd-length query with trailing frame count (e.g. '028C1') still matches."""
+        raw = b"7ED 05 62 02 8C 1F A0\r>"
+        assert extract_clean_payload(raw, "22", query="028C1") == [0x1F, 0xA0]
+
+    def test_mode22_multiframe_aborted_then_restarted(self) -> None:
+        """A truncated First Frame sequence restarts cleanly on a fresh First Frame."""
+        raw = (
+            b"7EC1010620101AABBCC\n"
+            b"7EC21DDEEFF\n"
+            b"7EC100A620101112233\n"
+            b"7EC2144556677AAAAAA\r>"
+        )
+        assert extract_clean_payload(raw, "22", query="0101", can_filter="7EC") == [
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+            0x55,
+            0x66,
+            0x77,
+        ]
