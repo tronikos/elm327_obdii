@@ -113,7 +113,7 @@ class CustomQueryItem:
             return None
         if self.context.filter:
             expected = self.context.filter.upper().encode()
-            if expected not in raw.upper():
+            if expected not in raw.upper().replace(b" ", b""):
                 _LOGGER.debug(
                     "Custom query %s: response from wrong ECU (expected %s, got %s)",
                     self.pid.id,
