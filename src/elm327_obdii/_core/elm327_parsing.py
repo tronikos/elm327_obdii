@@ -60,6 +60,15 @@ def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
                 continue
 
             parts = line.split()
+            # Some ELM327 adapters print a 29-bit ID as four separate bytes.
+            if (
+                len(parts) >= 5
+                and parts[0].upper() in ("18", "19")
+                and all(
+                    len(part) == 2 and _HEX_RE.fullmatch(part) for part in parts[:4]
+                )
+            ):
+                parts = ["".join(parts[:4]), *parts[4:]]
 
             # Fallback for AT S0 (spaces off) returning contiguous hex strings.
             # A single token longer than 3 chars is a contiguous hex frame -
@@ -296,10 +305,15 @@ def extract_clean_payload(
     ):
         total_len = ((first[0] & 0x0F) << 8) | first[1]
         reassembled: list[int] = list(first[2:])
+        next_sequence = 1
+        valid_sequence = True
         for hdr, cf in labeled[1:]:
             if hdr != ff_hdr:
                 continue
             if cf and 0x20 <= cf[0] <= 0x2F:
+                if cf[0] & 0x0F != next_sequence:
+                    valid_sequence = False
+                next_sequence = (next_sequence + 1) & 0x0F
                 reassembled.extend(cf[1:])
                 if total_len > 0 and len(reassembled) >= total_len:
                     break
@@ -313,10 +327,13 @@ def extract_clean_payload(
                 # fresh First Frame for the same response started; restart.
                 total_len = ((cf[0] & 0x0F) << 8) | cf[1]
                 reassembled = list(cf[2:])
+                next_sequence = 1
+                valid_sequence = True
             else:
                 break
-        if total_len > 0:
-            reassembled = reassembled[:total_len]
+        if not valid_sequence or total_len <= 0 or len(reassembled) < total_len:
+            return []
+        reassembled = reassembled[:total_len]
         dirty = [total_len, *reassembled]
     elif (
         start_idx is not None

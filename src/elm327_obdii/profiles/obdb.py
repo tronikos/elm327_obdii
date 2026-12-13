@@ -12,7 +12,8 @@ handles:
   - ``suggestedMetric`` → ``device_class`` mapping
   - Year filtering via ``filter`` (repo) or ``modelYears`` (legacy matrix)
   - Receive address (``rax``) from the per-vehicle repo
-  - Flow control (``fcm1``) and extra init (``fcm1`` → ``ATFCSM1``)
+  - Compact 29-bit CAN addresses with priority and tester overrides
+  - Flow control (``fcm1``), including physical Honda flow-control headers
   - Enumeration signals (``fmt.map``) → string-valued sensors
 """
 
@@ -319,7 +320,21 @@ def _build_custom_pid(
     if fmt is None:
         return None
 
+    can_header, can_filter, is_29bit = _resolve_can_addressing(
+        can_header, can_filter, repo_cmd
+    )
     init_extra = _build_init_extra(signal, repo_cmd)
+    if is_29bit:
+        # Context headers are sent before extra init. Reapply them after ATSP7,
+        # which changes the adapter's interpretation of ATSH.
+        commands = ["ATSP7", "ATCAF1", "ATCFC1", f"ATSH{can_header}"]
+        if can_filter:
+            commands.append(f"ATCRA{can_filter}")
+        if repo_cmd.get("fcm1"):
+            commands.extend([f"ATFCSH{can_header}", "ATFCSD300000", "ATFCSM1"])
+        else:
+            commands.append("ATFCSM0")
+        init_extra = ";".join(commands)
     unit = _translate_unit(raw_unit if isinstance(raw_unit, str) else None)
     device_class = _translate_device_class(
         signal, fmt, raw_unit if isinstance(raw_unit, str) else ""
@@ -498,6 +513,31 @@ def _translate_state_class(signal: dict[str, Any], fmt: dict[str, Any]) -> str |
     ):
         return "total_increasing"
     return "measurement"
+
+
+def _resolve_can_addressing(
+    header: str | None, receive: str | None, command: dict[str, Any]
+) -> tuple[str | None, str | None, bool]:
+    """Expand OBDb's compact 29-bit header using its priority and tester."""
+    protocol = command.get("proto")
+    compact = bool(
+        header and len(header) == 4 and header.upper().startswith(("DA", "DB"))
+    )
+    is_29bit = protocol == "15765-4-29bit" or (compact and protocol is None)
+    if not is_29bit or not header or len(header) != 4:
+        return header, receive, False
+    priority = int(command.get("pri", "18"), 16) & 0x1F
+    tester = int(command.get("tst", "F1"), 16)
+    header = f"{priority:02X}{header.upper()}{tester:02X}"
+    if receive:
+        value = int(receive, 16)
+        if value <= 0xFF:
+            receive = f"{priority:02X}DA{tester:02X}{value:02X}"
+        elif len(receive) < 8:
+            receive = f"{(priority << 24) | value:08X}"
+        else:
+            receive = receive.upper()
+    return header, receive, True
 
 
 def _build_init_extra(signal: dict[str, Any], repo_cmd: dict[str, Any]) -> str | None:
