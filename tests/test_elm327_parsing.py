@@ -66,6 +66,21 @@ class TestExtractDirtyArray:
         result = extract_dirty_array(raw)
         assert result == [0x05, 0x41, 0x0C, 0x41, 0xC2]
 
+    def test_spaced_29bit_header_split_into_bytes(self) -> None:
+        """AT S1 prints a 29-bit header as 4 separate bytes; none are data."""
+        raw = b"18 DA F1 10 05 41 0C 41 C2\r>"
+        assert extract_dirty_array(raw) == [0x05, 0x41, 0x0C, 0x41, 0xC2]
+
+    def test_spaced_29bit_header_not_starting_with_18(self) -> None:
+        """29-bit headers outside the 18xxxxxx OBD range (e.g. smart #1 BECM)."""
+        raw = b"1E C6 AE 80 04 62 DD 02 3A\r\r>"
+        assert extract_dirty_array(raw) == [0x04, 0x62, 0xDD, 0x02, 0x3A]
+
+    def test_contiguous_hex_29bit_header_not_starting_with_18(self) -> None:
+        """AT S0: an even-length line has an 8-char (29-bit) header."""
+        raw = b"1EC6AE800462DD023A\r>"
+        assert extract_dirty_array(raw) == [0x04, 0x62, 0xDD, 0x02, 0x3A]
+
     def test_empty_response(self) -> None:
         """Empty input returns an empty list."""
         assert extract_dirty_array(b"") == []
@@ -238,6 +253,13 @@ class TestExtractCleanPayload:
         """Mode 22 with a longer PID payload."""
         raw = b"7ED 05 62 02 8C 1F A0\r>"
         assert extract_clean_payload(raw, "22") == [0x1F, 0xA0]
+
+    def test_mode22_spaced_29bit_with_filter(self) -> None:
+        """Spaced 29-bit header matches an 8-char can_filter."""
+        raw = b"1E C6 AE 80 04 62 DD 02 3A\r\r>"
+        assert extract_clean_payload(
+            raw, "22", query="DD02", can_filter="1EC6AE80"
+        ) == [0x3A]
 
     def test_empty_response(self) -> None:
         """Empty input returns empty list."""
