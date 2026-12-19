@@ -22,7 +22,12 @@ from elm327_obdii._core.can_context import context_for_custom_pid
 from elm327_obdii._core.fmt_evaluator import make_fmt_evaluator
 from elm327_obdii._core.query_items import CustomQueryItem
 from elm327_obdii._core.schema import ProfileConfig
-from elm327_obdii.profiles.obdb import ObdbImporter
+from elm327_obdii.profiles.obdb import (
+    ObdbImporter,
+    _extract_fmt,
+    _resolve_can_addressing,
+    _year_matches_repo,
+)
 
 
 def _egolf_voltage_signal() -> dict:
@@ -254,57 +259,222 @@ class TestUnitTranslation:
 
 
 class TestDeviceClassMapping:
-    """suggestedMetric → device_class mapping."""
+    """suggestedMetric and unit → device_class / state_class mapping."""
 
     @pytest.mark.parametrize(
-        ("suggested", "expected_dc"),
+        ("suggested", "unit", "name", "expected_dc", "expected_sc"),
         [
-            ("stateOfCharge", "battery"),
-            ("odometer", "distance"),
-            ("electricRange", "distance"),
-            ("vehicleSpeed", "speed"),
-            ("batteryVoltage", "voltage"),
-            ("batteryCurrent", "current"),
-            ("batteryTemperature", "temperature"),
-            ("power", "power"),
-            ("energy", "energy"),
+            ("stateOfCharge", "percent", "SOC", "battery", "measurement"),
+            (
+                "starterBatteryStateOfCharge",
+                "percent",
+                "12V SOC",
+                "battery",
+                "measurement",
+            ),
+            ("odometer", "kilometers", "Odometer", "distance", "total_increasing"),
+            ("electricRange", "kilometers", "EV Range", "distance", "measurement"),
+            ("fuelRange", "miles", "Fuel Range", "distance", "measurement"),
+            ("speed", "kilometersPerHour", "Speed", "speed", "measurement"),
+            ("vehicleSpeed", "kilometersPerHour", "Speed", "speed", "measurement"),
+            ("cruiseSetSpeed", "milesPerHour", "Cruise", "speed", "measurement"),
+            ("tractionBatteryVoltage", "volts", "HV Volts", "voltage", "measurement"),
+            ("batteryVoltage", "volts", "HV Volts", "voltage", "measurement"),
+            ("tractionBatteryCurrent", "amps", "HV Amps", "current", "measurement"),
+            ("batteryCurrent", "amps", "HV Amps", "current", "measurement"),
+            ("batteryTemperature", "celsius", "Temp", "temperature", "measurement"),
+            (
+                "transmissionFluidTemperature",
+                "celsius",
+                "TFT",
+                "temperature",
+                "measurement",
+            ),
+            (
+                "frontLeftTirePressure",
+                "kilopascal",
+                "FL Tire",
+                "pressure",
+                "measurement",
+            ),
+            ("barometricPressure", "psi", "Baro", "pressure", "measurement"),
+            ("power", "kilowatts", "Power", "power", "measurement"),
+            ("energy", "kilowattHours", "Total Energy", "energy", "total_increasing"),
+            (
+                "energy",
+                "kilowattHours",
+                "Stored Energy",
+                "energy_storage",
+                "measurement",
+            ),
+            (
+                "tractionBatteryCapacity",
+                "kilowattHours",
+                "Capacity",
+                "energy_storage",
+                "measurement",
+            ),
+            # Fuel level is intentionally not mapped to battery.
+            ("fuelTankLevel", "percent", "Fuel Level", None, "measurement"),
+            ("fuelLevel", "percent", "Fuel Level", None, "measurement"),
         ],
     )
-    def test_suggested_metric_mapping(self, suggested: str, expected_dc: str) -> None:
-        """SuggestedMetric maps to the expected device_class."""
+    def test_suggested_metric_mapping(
+        self,
+        suggested: str,
+        unit: str,
+        name: str,
+        expected_dc: str | None,
+        expected_sc: str | None,
+    ) -> None:
+        """SuggestedMetric maps to valid HA-compatible device_class and state_class."""
         signal = {
             "cmd": {"22": "1E3B"},
-            "fmt": {"len": 8},
+            "fmt": {"len": 8, "unit": unit},
             "hdr": "7E5",
             "id": "TEST",
             "make": "VW",
             "model": "e-Golf",
-            "name": "Test",
+            "name": name,
             "suggestedMetric": suggested,
-            "unit": "volts",
+            "unit": unit,
         }
         profile = import_obdb_profile([signal])
-        assert profile.custom_pids[0].device_class == expected_dc
+        pid = profile.custom_pids[0]
+        assert pid.device_class == expected_dc
+        assert pid.state_class == expected_sc
 
     def test_enum_has_no_device_class(self) -> None:
-        """Enumeration signals have no device_class."""
+        """Enumeration signals have no device_class or state_class."""
         profile = import_obdb_profile([_enum_signal()])
         assert profile.custom_pids[0].device_class is None
+        assert profile.custom_pids[0].state_class is None
 
-    def test_unit_fallback_for_device_class(self) -> None:
-        """Without suggestedMetric, unit is used for device_class."""
+    @pytest.mark.parametrize(
+        ("unit", "name", "expected_dc", "expected_sc"),
+        [
+            ("volts", "Voltage", "voltage", "measurement"),
+            ("amps", "Current", "current", "measurement"),
+            ("kiloamps", "Huge Current", None, "measurement"),
+            ("percent", "Throttle Position", None, "measurement"),
+            ("celsius", "Coolant", "temperature", "measurement"),
+            ("kilometers", "Trip", "distance", "measurement"),
+            ("feet", "Altitude", "distance", "measurement"),
+            ("metersPerSecond", "Speed", "speed", "measurement"),
+            ("kilopascal", "Manifold", "pressure", "measurement"),
+            ("bars", "Boost", "pressure", "measurement"),
+            ("watts", "Power", "power", "measurement"),
+            ("kilowattHours", "HV Battery Remaining", "energy_storage", "measurement"),
+            (
+                "kilowattHours",
+                "HV Battery Total Charge",
+                "energy",
+                "total_increasing",
+            ),
+            ("liters", "Fuel Tank", "volume_storage", "measurement"),
+            ("liters", "Total Fuel Consumed", "volume", "total_increasing"),
+            ("seconds", "Runtime", "duration", "measurement"),
+            ("seconds", "Cumulative Runtime", "duration", "total_increasing"),
+            ("kilohertz", "Carrier", "frequency", "measurement"),
+            ("offon", "Switch", None, "measurement"),
+            ("noyes", "Charging", None, "measurement"),
+        ],
+    )
+    def test_unit_fallback_for_device_class(
+        self,
+        unit: str,
+        name: str,
+        expected_dc: str | None,
+        expected_sc: str | None,
+    ) -> None:
+        """Without suggestedMetric, unit determines valid device_class and state_class."""
         signal = {
             "cmd": {"22": "1E3B"},
-            "fmt": {"len": 8},
+            "fmt": {"len": 8, "unit": unit},
             "hdr": "7E5",
             "id": "TEST",
             "make": "VW",
             "model": "e-Golf",
-            "name": "Test",
-            "unit": "volts",
+            "name": name,
+            "unit": unit,
         }
         profile = import_obdb_profile([signal])
-        assert profile.custom_pids[0].device_class == "voltage"
+        pid = profile.custom_pids[0]
+        assert pid.device_class == expected_dc
+        assert pid.state_class == expected_sc
+
+    def test_incompatible_suggested_metric_unit_falls_back(self) -> None:
+        """A suggestedMetric whose unit is incompatible (e.g. capacity in Ah) omits device_class."""
+        signal = {
+            "cmd": {"22": "1E3B"},
+            "fmt": {"len": 16, "unit": "ampereHours"},
+            "hdr": "7E5",
+            "id": "CAP_AH",
+            "name": "Capacity",
+            "suggestedMetric": "tractionBatteryCapacity",
+        }
+        profile = import_obdb_profile(
+            repo_default={
+                "commands": [{"hdr": "7E5", "cmd": {"22": "1E3B"}, "signals": [signal]}]
+            }
+        )
+        assert profile.custom_pids[0].unit == "Ah"
+        assert profile.custom_pids[0].device_class is None
+
+    @pytest.mark.parametrize(
+        ("obdb_unit", "expected"),
+        [
+            ("offon", None),
+            ("onoff", None),
+            ("noyes", None),
+            ("yesno", None),
+            ("hex", None),
+            ("ascii", None),
+            ("scalar", None),
+            ("normal", None),
+            ("unknown", None),
+            ("radians", "rad"),
+            ("feet", "ft"),
+            ("inches", "in"),
+            ("yards", "yd"),
+            ("kilohertz", "kHz"),
+            ("megahertz", "MHz"),
+            ("gigahertz", "GHz"),
+            ("millihertz", "mHz"),
+            ("microhertz", "µHz"),
+            ("nanohertz", "nHz"),
+            ("terahertz", "THz"),
+            ("microohms", "µΩ"),
+            ("kiloampereHours", "kAh"),
+            ("coulombs", "C"),
+            ("framesPerSecond", "fps"),
+            ("poundFoot", "lb·ft"),
+            ("inchPound", "in·lb"),
+            ("milligramsPerDeciliter", "mg/dL"),
+            ("milligramsPerStroke", "mg/stroke"),
+        ],
+    )
+    def test_schema_units_and_unitless_markers(
+        self, obdb_unit: str, expected: str | None
+    ) -> None:
+        """All official OBDb unitEnum entries and unitless markers map accurately."""
+        repo = {
+            "commands": [
+                {
+                    "hdr": "7E5",
+                    "cmd": {"22": "1E3B"},
+                    "signals": [
+                        {
+                            "id": "U",
+                            "name": "Unit Test",
+                            "fmt": {"len": 8, "unit": obdb_unit},
+                        }
+                    ],
+                }
+            ]
+        }
+        profile = import_obdb_profile(repo_default=repo)
+        assert profile.custom_pids[0].unit == expected
 
 
 class TestYearFiltering:
@@ -372,7 +542,7 @@ class TestYearFiltering:
 
 
 class TestRepoIntegration:
-    """Per-vehicle repo default.json provides rax and dbgfilter."""
+    """Per-vehicle repo default.json provides rax, eax, fcm1, and filter."""
 
     def test_rax_from_repo(self) -> None:
         """Rax from the repo becomes can_filter."""
@@ -464,7 +634,7 @@ class TestRepoIntegration:
         assert pid.id == "EGOLF_HVBAT_VOLTS"
         assert pid.can_header == "7E5"
         assert pid.can_filter == "7ED"
-        assert pid.init_extra == "ATFCSM1"
+        assert pid.init_extra == "ATFCSH7E5;ATFCSD300000;ATFCSM1"
         assert pid.unit == "V"
         assert pid.device_class == "voltage"
         assert pid.fmt["min"] == 0
@@ -647,14 +817,21 @@ class TestObdb29BitAddressing:
         assert pid.can_filter == "1EC6EE80"
         assert pid.init_extra == "ATSP7;ATFCSH1DD01637;ATFCSD300000;ATFCSM1"
 
-    def test_kline_4char_header_not_expanded(self) -> None:
-        """4-char K-line headers with proto=14230 are left untouched."""
-        pid = self._make_29bit_profile(
+    def test_kline_4char_header_not_expanded_and_skipped(self) -> None:
+        """4-char K-line headers with proto=14230 are left untouched and skipped on import."""
+        assert _resolve_can_addressing("812A", None, {"proto": "14230"}) == (
+            "812A",
+            None,
+            False,
+        )
+        profile = self._make_29bit_profile(
             hdr="812A", receive=None, fcm1=False, proto="14230"
-        ).custom_pids[0]
-        assert pid.can_header == "812A"
-        assert pid.can_filter is None
-        assert pid.init_extra is None
+        )
+        assert profile.custom_pids == []
+        profile_9141 = self._make_29bit_profile(
+            hdr="686A", receive=None, fcm1=False, proto="9141-2"
+        )
+        assert profile_9141.custom_pids == []
 
     def test_7char_rax_preserves_top_byte(self) -> None:
         """A 7-char full 29-bit rax is zero-padded rather than ORed with pri."""
@@ -780,3 +957,328 @@ class TestObdbRepoCatalog:
         matrix = await fetch_obdb_matrix(session, token="test-token")
         assert set(matrix.keys()) == set(vehicles.keys())
         assert all(v == [] for v in matrix.values())
+
+
+class TestObdbHardeningAndEdgeCases:
+    """Comprehensive edge-case tests for OBDb addressing, filters, fmt, and dedup."""
+
+    def test_11bit_fcm1_emits_full_flow_control_sequence(self) -> None:
+        """11-bit CAN fcm1=true emits ATFCSH + ATFCSD + ATFCSM1."""
+        repo = {
+            "commands": [
+                {
+                    "hdr": "710",
+                    "rax": "77A",
+                    "fcm1": True,
+                    "cmd": {"22": "2AB2"},
+                    "signals": [
+                        {
+                            "id": "CAP",
+                            "name": "Capacity",
+                            "fmt": {"len": 32, "div": 100, "unit": "kilowattHours"},
+                        }
+                    ],
+                }
+            ]
+        }
+        pid = import_obdb_profile(repo_default=repo).custom_pids[0]
+        assert pid.init_extra == "ATFCSH710;ATFCSD300000;ATFCSM1"
+
+    def test_eax_extended_addressing_with_and_without_fcm1(self) -> None:
+        """OBDb eax emits ATCEA<eax> and prefixes ATFCSD when fcm1 is also enabled."""
+        repo = {
+            "commands": [
+                {
+                    "hdr": "6F1",
+                    "eax": "07",
+                    "rax": "607",
+                    "cmd": {"22": "DDBC"},
+                    "signals": [
+                        {"id": "I3_SOC", "name": "SOC", "fmt": {"len": 16, "div": 10}}
+                    ],
+                },
+                {
+                    "hdr": "6F1",
+                    "eax": "07",
+                    "rax": "607",
+                    "fcm1": True,
+                    "cmd": {"22": "DDBF"},
+                    "signals": [
+                        {"id": "I3_VOLT", "name": "Volt", "fmt": {"len": 16, "div": 10}}
+                    ],
+                },
+                {
+                    "hdr": "6F1",
+                    "eax": "ZZ",
+                    "cmd": {"22": "BAD1"},
+                    "signals": [{"id": "BAD_EAX", "name": "Bad", "fmt": {"len": 8}}],
+                },
+            ]
+        }
+        pids = {p.id: p for p in import_obdb_profile(repo_default=repo).custom_pids}
+        assert pids["I3_SOC"].init_extra == "ATCEA07"
+        assert pids["I3_VOLT"].init_extra == "ATCEA07;ATFCSH6F1;ATFCSD07300000;ATFCSM1"
+        assert "BAD_EAX" not in pids
+
+    def test_single_year_from_equals_to_filter(self) -> None:
+        """Filter with from == to matches ONLY that year, not all years."""
+        cmd = {"filter": {"from": 2020, "to": 2020}}
+        assert _year_matches_repo(cmd, 2019) is False
+        assert _year_matches_repo(cmd, 2020) is True
+        assert _year_matches_repo(cmd, 2021) is False
+
+    def test_filter_edge_cases_and_extract_model_years(self) -> None:
+        """Handles to-only, years list, bool rejection, and filter range extraction."""
+        assert _year_matches_repo({"filter": {"to": 2018}}, 2018) is True
+        assert _year_matches_repo({"filter": {"to": 2018}}, 2019) is False
+        assert _year_matches_repo({"filter": {"years": [2017, True]}}, 2017) is True
+        assert _year_matches_repo({"filter": {"years": [True]}}, 1) is False
+        assert _year_matches_repo({"filter": {"unknown": 1}}, 2020) is False
+
+        repo = {
+            "commands": [
+                {
+                    "hdr": "7E5",
+                    "cmd": {"22": "0001"},
+                    "filter": {"from": 2018, "to": 2020},
+                    "signals": [{"id": "S1", "name": "S1", "fmt": {"len": 8}}],
+                },
+                {
+                    "hdr": "7E5",
+                    "cmd": {"22": "0002"},
+                    "filter": {"years": [2015, True, False]},
+                    "signals": [{"id": "S2", "name": "S2", "fmt": {"len": 8}}],
+                },
+                {
+                    "hdr": "7E5",
+                    "cmd": {"22": "0003"},
+                    "filter": {"from": 1950, "to": 2025},  # span > 50 years
+                    "signals": [{"id": "S3", "name": "S3", "fmt": {"len": 8}}],
+                },
+            ]
+        }
+        pids = {p.id: p for p in import_obdb_profile(repo_default=repo).custom_pids}
+        assert pids["S1"].model_years == [2018, 2019, 2020]
+        assert pids["S2"].model_years == [2015]
+        assert pids["S3"].model_years == [1950, 2025]
+        assert extract_obdb_model_years(None) == []
+        assert extract_obdb_model_years({"commands": "bad"}) == []
+
+    def test_duplicate_signal_ids_deduplicated_and_disambiguated(self) -> None:
+        """Exact duplicates are dropped; variant definitions get unique IDs."""
+        repo = {
+            "commands": [
+                {
+                    "hdr": "7E1",
+                    "cmd": {"22": "1001"},
+                    "filter": {"to": 2019},
+                    "signals": [{"id": "CVT_T", "name": "CVT Temp", "fmt": {"len": 8}}],
+                },
+                # Exact duplicate of first command/signal
+                {
+                    "hdr": "7E1",
+                    "cmd": {"22": "1001"},
+                    "filter": {"to": 2019},
+                    "signals": [{"id": "CVT_T", "name": "CVT Temp", "fmt": {"len": 8}}],
+                },
+                # Different query for 2020+ sharing the same signal id
+                {
+                    "hdr": "7E1",
+                    "cmd": {"22": "2002"},
+                    "filter": {"from": 2020},
+                    "signals": [{"id": "CVT_T", "name": "CVT Temp", "fmt": {"len": 8}}],
+                },
+            ]
+        }
+        all_years = import_obdb_profile(repo_default=repo)
+        assert [p.id for p in all_years.custom_pids] == ["CVT_T", "CVT_T_2"]
+
+        only_2022 = import_obdb_profile(repo_default=repo, selected_year=2022)
+        assert [p.id for p in only_2022.custom_pids] == ["CVT_T"]
+
+    def test_legacy_matrix_repo_lookup_disambiguates_ecu_and_year(self) -> None:
+        """Legacy repo_cmd_map matches by (hdr, mode, query) case-insensitively and by year."""
+        repo = {
+            "commands": [
+                {
+                    "hdr": "7e0",
+                    "rax": "7e8",
+                    "cmd": {"22": "1e3b"},
+                    "filter": {"to": 2019},
+                    "signals": [],
+                },
+                {
+                    "hdr": "7e5",
+                    "rax": "7ed",
+                    "cmd": {"22": "1e3b"},
+                    "filter": {"from": 2020},
+                    "signals": [],
+                },
+                {
+                    "hdr": "812A",
+                    "proto": "14230",
+                    "cmd": {"22": "9999"},
+                    "signals": [],
+                },
+            ]
+        }
+        signals = [
+            {
+                "id": "S_OLD",
+                "name": "Old",
+                "hdr": "7E0",
+                "cmd": {"22": "1E3B"},
+                "fmt": {"len": 8},
+                "modelYears": [2018],
+            },
+            {
+                "id": "S_NEW",
+                "name": "New",
+                "hdr": "7E5",
+                "cmd": {"22": "1E3B"},
+                "fmt": {"len": 8},
+                "modelYears": [2021],
+            },
+            {
+                "id": "S_KLINE",
+                "name": "KLine",
+                "hdr": "812A",
+                "cmd": {"22": "9999"},
+                "fmt": {"len": 8},
+            },
+        ]
+        prof_2018 = import_obdb_profile(signals, repo_default=repo, selected_year=2018)
+        assert len(prof_2018.custom_pids) == 1
+        assert prof_2018.custom_pids[0].id == "S_OLD"
+        assert prof_2018.custom_pids[0].can_filter == "7E8"
+
+        prof_2021 = import_obdb_profile(signals, repo_default=repo, selected_year=2021)
+        assert len(prof_2021.custom_pids) == 1
+        assert prof_2021.custom_pids[0].id == "S_NEW"
+        assert prof_2021.custom_pids[0].can_filter == "7ED"
+
+    def test_extract_fmt_validation_edge_cases(self) -> None:
+        """_extract_fmt handles explicit None, bad types, NaN, min>max, and strict map keys."""
+        # Explicit bix=None falls back to bitOffset / 0.
+        assert _extract_fmt({"fmt": {"bix": None, "len": 8}}) == {"bix": 0, "len": 8}
+        assert _extract_fmt({"bitOffset": 16, "fmt": {"bix": None, "len": 8}}) == {
+            "bix": 16,
+            "len": 8,
+        }
+        # Invalid bix/len/div/min>max rejected.
+        assert _extract_fmt({"fmt": {"bix": -1, "len": 8}}) is None
+        assert _extract_fmt({"fmt": {"bix": True, "len": 8}}) is None
+        assert _extract_fmt({"fmt": {"len": 0}}) is None
+        assert _extract_fmt({"fmt": {"len": 65}}) is None
+        assert _extract_fmt({"fmt": {"len": True}}) is None
+        assert _extract_fmt({"fmt": {"len": 8, "div": 0}}) is None
+        assert _extract_fmt({"fmt": {"len": 8, "min": 100, "max": 10}}) is None
+
+        # Non-finite floats ignored; nullmin/nullmax preserved.
+        fmt_nan = _extract_fmt(
+            {
+                "fmt": {
+                    "len": 8,
+                    "mul": float("nan"),
+                    "add": float("inf"),
+                    "nullmin": 0,
+                    "nullmax": 255,
+                }
+            }
+        )
+        assert fmt_nan == {"bix": 0, "len": 8, "nullmin": 0, "nullmax": 255}
+
+        # Strict integer keys for map: rejects "--1", "-0", "+1"; handles None value.
+        fmt_map = _extract_fmt(
+            {
+                "fmt": {
+                    "len": 8,
+                    "map": {
+                        "0": {"value": None},
+                        "-1": "NEG",
+                        "--1": "BAD",
+                        "-0": "BAD_ZERO",
+                        "+1": "BAD_PLUS",
+                        "abc": "BAD_ALPHA",
+                    },
+                }
+            }
+        )
+        assert fmt_map == {"bix": 0, "len": 8, "map": {"0": "0", "-1": "NEG"}}
+
+        # Empty map after filtering returns None.
+        assert _extract_fmt({"fmt": {"len": 8, "map": {"--1": "BAD"}}}) is None
+        assert _extract_fmt({"fmt": {"len": 8, "map": {}}}) is None
+
+    def test_resolve_can_addressing_normalization_and_validation(self) -> None:
+        """11-bit headers/filters are normalized; invalid hex raises ValueError."""
+        assert _resolve_can_addressing(" 7e5 ", " 7ed ", {}) == ("7E5", "7ED", False)
+        assert _resolve_can_addressing("7e5", "   ", {}) == ("7E5", None, False)
+        assert _resolve_can_addressing(
+            "18DA01F1", "01", {"proto": "15765-4-29bit"}
+        ) == ("18DA01F1", "18DAF101", True)
+        assert _resolve_can_addressing("7E5", "7ED", {"proto": "15765-4-11bit"}) == (
+            "7E5",
+            "7ED",
+            False,
+        )
+
+        with pytest.raises(ValueError, match="receive address"):
+            _resolve_can_addressing("7E5", "ZZZ", {})
+        with pytest.raises(ValueError, match="priority"):
+            _resolve_can_addressing("DA01", "01", {"pri": "ZZ"})
+        with pytest.raises(ValueError, match="tester"):
+            _resolve_can_addressing("DA01", "01", {"tst": "ZZ"})
+        with pytest.raises(ValueError, match="receive address"):
+            _resolve_can_addressing("DA01", "ZZ", {})
+
+    def test_malformed_repo_and_matrix_inputs(self) -> None:
+        """Malformed repo commands, signals, and matrix entries are skipped safely."""
+        assert import_obdb_profile(None, repo_default=None) == ProfileConfig()
+        assert (
+            import_obdb_profile(None, repo_default={"commands": "bad"})
+            == ProfileConfig()
+        )
+
+        repo = {
+            "commands": [
+                "not-a-dict",
+                {"hdr": "7E5", "cmd": {}, "signals": []},
+                {"hdr": "7E5", "cmd": {"22": "0001"}, "signals": "not-a-list"},
+                {
+                    "hdr": "7E5",
+                    "cmd": {"22": "0002"},
+                    "signals": ["not-a-dict", {"id": "NO_FMT"}],
+                },
+                {
+                    "fcm1": True,
+                    "cmd": {"22": "0003"},
+                    "signals": [{"id": "NO_HDR", "name": "NoHdr", "fmt": {"len": 8}}],
+                },
+            ]
+        }
+        prof = import_obdb_profile(repo_default=repo)
+        assert [p.id for p in prof.custom_pids] == ["NO_HDR"]
+        assert prof.custom_pids[0].init_extra == "ATFCSM1"
+
+        # Legacy matrix malformed entries + single-year and bool modelYears.
+        matrix = [
+            "not-a-dict",
+            {"id": "NO_CMD", "fmt": {"len": 8}},
+            {
+                "id": "BOOL_YEARS",
+                "cmd": {"22": "1234"},
+                "fmt": {"len": 8},
+                "modelYears": [True],
+            },
+            {
+                "id": "ONE_YEAR",
+                "cmd": {"22": "1235"},
+                "fmt": {"len": 8},
+                "modelYears": [2020],
+            },
+        ]
+        p_2020 = import_obdb_profile(matrix, selected_year=2020)  # type: ignore[arg-type]
+        assert {p.id for p in p_2020.custom_pids} == {"BOOL_YEARS", "ONE_YEAR"}
+        p_2021 = import_obdb_profile(matrix, selected_year=2021)  # type: ignore[arg-type]
+        assert {p.id for p in p_2021.custom_pids} == {"BOOL_YEARS"}

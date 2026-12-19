@@ -1,52 +1,60 @@
 # elm327_obdii
 
-[![PyPI Version](https://img.shields.io/pypi/v/elm327_obdii.svg)](https://pypi.org/project/elm327_obdii/)
+[![PyPI Version](https://img.shields.io/pypi/v/elm327-obdii.svg)](https://pypi.org/project/elm327-obdii/)
+[![Python Versions](https://img.shields.io/pypi/pyversions/elm327-obdii.svg)](https://pypi.org/project/elm327-obdii/)
+[![Pytest](https://github.com/tronikos/elm327_obdii/actions/workflows/pytest.yml/badge.svg)](https://github.com/tronikos/elm327_obdii/actions/workflows/pytest.yml)
+[![Pre-commit](https://github.com/tronikos/elm327_obdii/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/tronikos/elm327_obdii/actions/workflows/pre-commit.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A Python library for reading vehicle diagnostic data from ELM327 Bluetooth Low Energy (BLE) OBD-II adapters.
+A Python 3.12+ library for reading vehicle diagnostic data from ELM327 Bluetooth Low Energy (BLE) OBD-II adapters.
 
-This library is used by the [ELM327 OBD-II BLE integration in Home Assistant](https://github.com/tronikos/elm327_obdii_ble).
+Framework-agnostic core powering the [ELM327 OBD-II BLE integration for Home Assistant](https://github.com/tronikos/elm327_obdii_ble).
 
 ## Features
 
-- Connect to ELM327 BLE OBD-II adapters via Bluetooth
-- Read standard OBD-II Mode 01 PIDs (engine speed, vehicle speed, coolant temperature, fuel level, etc.)
-- Read vehicle-specific custom PIDs from OBDb and WiCAN community profiles
-- Voltage-gated polling state machine to protect the vehicle's 12V auxiliary battery
-- Structured `fmt` formula representation for signal decoding (bit extraction, linear scaling, enumerations)
-- CAN context management (ATSH/ATCRA header/filter switching for multi-ECU vehicles)
-
-## Data Sources
-
-The library fetches vehicle profile data at runtime from:
-
-- [OBDb](https://github.com/OBDb) — community-maintained database of 800+ vehicle models by OBDb contributors. Licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
-- [WiCAN](https://github.com/meatpiHQ/wican-fw) — meatpiHQ/wican-fw repository with 77 vehicle profiles. Licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html).
-
-The fetched profile data is subject to those licenses. The library code itself is Apache 2.0 and does not distribute any profile data.
+- **BLE transport with dynamic GATT discovery**: Connects via `bleak` + `bleak-retry-connector` and automatically discovers read/write serial characteristics when non-standard UUIDs are used.
+- **Standard OBD-II Mode 01 PIDs**: Scans ECU-supported PIDs and decodes standard parameters (RPM, speed, coolant temperature, fuel level, etc.) via `py-obdii`.
+- **Community vehicle profiles**: Fetches and imports vehicle-specific custom PIDs at runtime from [OBDb](https://github.com/OBDb) (800+ models) and [WiCAN](https://github.com/meatpiHQ/wican-fw) (90+ profiles).
+- **11-bit and 29-bit CAN addressing**: Manages `ATSH`, `ATCP`, `ATCRA`, `ATCEA` (extended addressing), `ATSP7`, and `ATFCSH`/`ATFCSD`/`ATFCSM1` flow control, plus ISO 15765-2 multi-frame reassembly.
+- **Structured `fmt` decoder**: Safe, eval-free bit-field extraction with Motorola/Intel byte order, signed two's complement, linear scaling, clamping, null sentinels, and enumerations.
+- **12V battery-protection polling state machine**: Hysteresis voltage gating via `AT RV` (`CAR_ON`, `GRACE_PERIOD`, `CAR_OFF`, `OUT_OF_RANGE`) so parked vehicles are not drained.
+- **Standalone CLI**: Built-in interactive setup wizard and polling tool (`python -m elm327_obdii`).
 
 ## Installation
+
+Requires Python 3.12 or newer.
 
 ```bash
 pip install elm327_obdii
 ```
 
-## Usage
+## Quick Start
+
+### Polling Standard and Custom PIDs
 
 ```python
 import asyncio
 import bleak
 from elm327_obdii import (
-    DEFAULT_READ_CHAR_UUID,
-    DEFAULT_WRITE_CHAR_UUID,
+    RECOMMENDED_DEFAULTS,
     Poller,
     PollerConfig,
     ProfileConfig,
 )
 
+# Common ELM327 BLE serial UUIDs (TransportBLE falls back to dynamic GATT
+# discovery automatically if your adapter uses different characteristics).
+UUID_WRITE = "0000fff2-0000-1000-8000-00805f9b34fb"
+UUID_READ = "0000fff1-0000-1000-8000-00805f9b34fb"
 
-async def main():
+
+async def main() -> None:
+    ble_device = await bleak.BleakScanner.find_device_by_address("AA:BB:CC:DD:EE:FF")
+    if ble_device is None:
+        raise RuntimeError("Adapter not found")
+
     config = PollerConfig(
-        profile=ProfileConfig(),
+        profile=ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS)),
         atrv_supported=True,
         voltage_check_enabled=True,
         voltage_on=13.1,
@@ -56,60 +64,153 @@ async def main():
     poller = Poller(config)
     loop = asyncio.get_running_loop()
 
-    # Connect to the adapter (provide a BLEDevice from bleak)
-    ble_device = await bleak.BleakScanner.find_device_by_address("AA:BB:CC:DD:EE:FF")
-    await asyncio.to_thread(
-        poller.connect,
-        ble_device,
-        loop,
-        DEFAULT_WRITE_CHAR_UUID,
-        DEFAULT_READ_CHAR_UUID,
+    connected = await asyncio.to_thread(
+        poller.connect, ble_device, loop, UUID_WRITE, UUID_READ
     )
+    if not connected:
+        raise RuntimeError("Could not connect to adapter")
 
-    # Poll once
-    result = await asyncio.to_thread(poller.poll_once)
-    print(f"State: {result.state}, Voltage: {result.voltage}")
-    print(f"Data: {result.data}")
+    try:
+        result = await asyncio.to_thread(poller.poll_once)
+        print(f"State: {result.state.value}, Voltage: {result.voltage}")
+        print(f"Data: {result.data}")
+    finally:
+        await asyncio.to_thread(poller.disconnect)
 
 
 asyncio.run(main())
 ```
 
+### Probing an Adapter
+
+Use `probe_adapter` to verify BLE connectivity, discover actual GATT UUIDs, check `AT RV` battery-voltage support, and scan supported Mode 01 PIDs:
+
+```python
+import asyncio
+import bleak
+from elm327_obdii import probe_adapter
+
+
+async def probe(address: str) -> None:
+    device = await bleak.BleakScanner.find_device_by_address(address)
+    if device is None:
+        return
+    result = await asyncio.to_thread(
+        probe_adapter,
+        device,
+        asyncio.get_running_loop(),
+        "0000fff2-0000-1000-8000-00805f9b34fb",
+        "0000fff1-0000-1000-8000-00805f9b34fb",
+        10.0,
+    )
+    print(result.success, result.uuid_write, result.uuid_read)
+    print("Supported PIDs:", result.scanned_supported)
+```
+
+### Fetching and Importing Community Profiles
+
+#### OBDb (recommended for EVs and modern multi-ECU vehicles)
+
+`fetch_obdb_vehicles` paginates the `OBDb` GitHub organization via the GitHub REST API. Set `GITHUB_TOKEN` or `GH_TOKEN` in the environment (or pass `token=...`) to avoid GitHub's 60 req/hr unauthenticated rate limit.
+
+```python
+import aiohttp
+from elm327_obdii import (
+    extract_obdb_model_years,
+    fetch_obdb_repo_default_json,
+    fetch_obdb_vehicles,
+    import_obdb_profile,
+)
+
+
+async def load_obdb_profile(make: str, model: str, year: int | None = None):
+    async with aiohttp.ClientSession() as session:
+        vehicles = await fetch_obdb_vehicles(session)
+        repo = vehicles[(make, model)]
+        repo_default = await fetch_obdb_repo_default_json(
+            session, make, model, repo=repo
+        )
+    if repo_default is None:
+        return None
+    available_years = extract_obdb_model_years(repo_default)
+    print("Model years with differing definitions:", available_years)
+    return import_obdb_profile(
+        repo_default=repo_default,
+        selected_year=year,
+        make=make,
+        model=model,
+    )
+```
+
+#### WiCAN
+
+```python
+import aiohttp
+from elm327_obdii import fetch_wican_profiles, import_wican_profile
+
+
+async def load_wican_profile(car_model: str):
+    async with aiohttp.ClientSession() as session:
+        profiles = await fetch_wican_profiles(session)
+    return import_wican_profile(profiles[car_model])
+```
+
+## Structured `fmt` Formula Format
+
+Custom PIDs decode responses using a JSON-serializable `fmt` dictionary applied to the **clean payload** (data bytes only, after CAN header, ISO-TP PCI bytes, mode echo, and PID echo have been stripped). Bit numbering is Motorola (MSB-first within each byte, `bix = 0` is bit 7 of byte 0).
+
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bix` | `int` | Yes | Zero-based bit offset into the clean payload (`>= 0`). |
+| `len` | `int` | Yes | Field width in bits (`1..64`). |
+| `mul` | `float` | No | Multiplier applied to raw integer (`default: 1`). |
+| `div` | `float` | No | Divisor applied to raw integer (`default: 1`, must not be `0`). |
+| `add` | `float` | No | Offset added after `raw * mul / div` (`default: 0`). |
+| `sign` | `bool` | No | Interpret extracted bits as two's complement signed integer. |
+| `blsb` | `bool` | No | Reverse byte order before extraction (Intel / little-endian). |
+| `min` / `max` | `float` | No | Inclusive clamp bounds applied to scaled numeric values. |
+| `nullmin` / `nullmax` | `float` | No | Inclusive sentinel bounds: values `<= nullmin` or `>= nullmax` return `None`. |
+| `map` | `dict[str, str]` | No | Integer-string lookup table for enumeration signals (returns `str` or `None`). |
+
+Helper functions `validate_fmt`, `evaluate_fmt`, `make_fmt_evaluator`, `parse_formula_string`, `fmt_to_string`, `form_input_to_fmt`, and `form_input_to_fmt_from_hybrid` are exported at the top level of `elm327_obdii`.
+
+## Polling State Machine
+
+When `atrv_supported` and `voltage_check_enabled` are enabled, `Poller.poll_once()` queries `AT RV` before running the query plan:
+
+| State (`PollingState`) | Meaning |
+| --- | --- |
+| `out_of_range` | Initial state before a vehicle is detected (or after `poller.reset_state()`). |
+| `car_on` | Voltage is at or above threshold (`voltage_on` when waking from `car_off`, `voltage_off` otherwise); full query plan runs. |
+| `grace_period` | Voltage dropped below `voltage_off` for less than `grace_seconds`; query plan still runs to handle brief dips. |
+| `car_off` | Voltage stayed below `voltage_off` past `grace_seconds`; query plan is skipped so callers can disconnect and slow down polling. |
+
+Calling `poller.disconnect()` closes the BLE link and resets connection-scoped adapter state while preserving `poller.state`. Call `poller.reset_state()` to return the state machine to `PollingState.OUT_OF_RANGE`.
+
 ## CLI Usage
 
-The library ships a standalone CLI tool for testing it directly against a
-BLE OBD-II adapter — useful for development and debugging on any BLE-capable
-machine. Run it as a module:
+Run the built-in CLI against any BLE OBD-II adapter:
 
 ```bash
 python -m elm327_obdii
 ```
 
-### First run — setup wizard
+### First Run — Setup Wizard
 
-On the first run (or when `~/.elm327_obdii_config.json` doesn't exist), the
-CLI launches an interactive setup wizard:
+When `~/.elm327_obdii_config.json` does not exist yet, the CLI launches an interactive wizard:
 
-1. **Scan** for BLE devices whose name advertises "OBD" or "ELM327".
-2. **Pick** an adapter from a numbered list.
-3. **Pick a vehicle profile**:
+1. **Scan** for nearby BLE adapters.
+2. **Select** an adapter from the numbered list.
+3. **Choose a vehicle profile**:
    - `None` — standard Mode 01 PIDs only (`RECOMMENDED_DEFAULTS`).
-   - `WiCAN` — fetches the upstream `vehicle_profiles.json` and lets you
-     pick a car model.
-   - `OBDb` — fetches the OBDb vehicle list from GitHub, then walks you
-     through make → model → year selection.
-4. **Probe** the adapter to confirm AT RV works and to discover the BLE
-   GATT UUIDs (falls back to dynamic discovery if the defaults don't match).
-5. **Save** the config (address, UUIDs, voltage thresholds, profile) to
-   `~/.elm327_obdii_config.json` so subsequent runs skip the wizard.
+   - `WiCAN` — fetches `vehicle_profiles.json` and lets you pick a model.
+   - `OBDb` — fetches the OBDb catalog from GitHub (respects `GITHUB_TOKEN`/`GH_TOKEN`) and walks through make, model, and year selection.
+4. **Probe** the adapter to confirm `AT RV` support and discover GATT UUIDs.
+5. **Save** the configuration to `~/.elm327_obdii_config.json`.
 
-### Subsequent runs — polling loop
+### Subsequent Runs — Polling Loop
 
-Once a config exists, the CLI loads it, connects to the adapter, and polls
-in a loop. Each poll prints the state-machine state, battery voltage, and
-the decoded value of every PID in the query plan:
-
-```raw
+```text
 --- poll #1 ---
 state:    car_on
 voltage:  14.23 V
@@ -120,50 +221,21 @@ data:
 (sleeping 10.0s until next poll)
 ```
 
-The poll interval adapts to the state machine: ~10s while the car is on,
-~5 min once the voltage gate declares the car off (to protect the 12V
-auxiliary battery). Press `Ctrl+C` to disconnect and exit.
+The poll interval adapts automatically (~10s while `car_on`, ~5 min while `car_off`). Press `Ctrl+C` to disconnect and exit.
 
-### Command-line flags
+### Command-line Flags
 
 | Flag | Description |
 | --- | --- |
-| `-d`, `--debug` | Enable `DEBUG`-level logging for the `elm327_obdii` and `obdii` loggers. |
+| `-d`, `--debug` | Enable `DEBUG` logging for `elm327_obdii` and `obdii`. |
 | `-c PATH`, `--config PATH` | Path to the config file (default: `~/.elm327_obdii_config.json`). |
-| `--reconfigure` | Delete the existing config and re-run the setup wizard. |
-| `--no-profile` | Ignore the saved profile and use only `RECOMMENDED_DEFAULTS` (standard Mode 01 PIDs). |
-| `--interval SECONDS` | Override the poll interval (default: from the state machine). |
+| `--reconfigure` | Re-run the setup wizard and overwrite the saved config on success. |
+| `--no-profile` | Ignore the saved profile and poll only `RECOMMENDED_DEFAULTS`. |
+| `--interval SECONDS` | Override the poll interval in seconds. |
 | `--once` | Poll once and exit instead of looping. |
-| `--list-pids` | List every PID in the query plan (standard + custom) and exit — no BLE connection needed. |
+| `--list-pids` | Print every PID in the query plan and exit without connecting. |
 
-### Examples
-
-```bash
-# First run: launch the setup wizard
-python -m elm327_obdii
-
-# Poll once and exit (smoke test)
-python -m elm327_obdii --once
-
-# Verbose logging for debugging the state machine / query plan
-python -m elm327_obdii --debug
-
-# List the PIDs that would be polled, without connecting
-python -m elm327_obdii --list-pids
-
-# Poll every 2 seconds regardless of state
-python -m elm327_obdii --interval 2
-
-# Re-run the setup wizard (e.g. to switch adapters or vehicles)
-python -m elm327_obdii --reconfigure
-
-# Use a non-default config path
-python -m elm327_obdii --config /tmp/elm327_test.json
-```
-
-### Config file format
-
-The config file is plain JSON and may be edited by hand:
+### Config File Format
 
 ```json
 {
@@ -179,11 +251,11 @@ The config file is plain JSON and may be edited by hand:
     "standard_pids": ["FUEL_LEVEL"],
     "custom_pids": [
       {
-        "id": "egolf-soc-bms",
-        "name": "SOC BMS",
+        "id": "EGOLF_HVBAT_SOC",
+        "name": "HV battery charge",
         "mode": "22",
-        "query": "028C1",
-        "fmt": {"bix": 32, "len": 8, "div": 2.5},
+        "query": "028C",
+        "fmt": {"bix": 0, "len": 8, "mul": 100, "div": 255, "min": 0, "max": 100},
         "can_header": "7E5",
         "can_filter": "7ED",
         "unit": "%",
@@ -195,42 +267,38 @@ The config file is plain JSON and may be edited by hand:
 }
 ```
 
-The `profile` block is the serialized form of `ProfileConfig.to_dict()` —
-the same shape the library uses for Home Assistant config entries — so
-profiles built via the wizard or imported from WiCAN/OBDb are stored
-verbatim and don't need to be re-fetched on subsequent runs.
+The `profile` block is the serialized form of `ProfileConfig.to_dict()`.
+
+## Data Sources and Licensing
+
+The library fetches vehicle profile definitions at runtime from:
+
+- [OBDb](https://github.com/OBDb) — community-maintained database of 800+ vehicle models by OBDb contributors, licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+- [WiCAN](https://github.com/meatpiHQ/wican-fw) — `meatpiHQ/wican-fw` repository with 90+ vehicle profiles, licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html).
+
+Fetched profile data remains subject to those upstream licenses. This library is licensed under Apache 2.0 and does not bundle or redistribute upstream profiles.
 
 ## Development
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-# for Windows CMD:
-# .venv\Scripts\activate.bat
-# for Windows PowerShell:
-# .venv\Scripts\Activate.ps1
-
 pip install -e ".[test]"
-pytest
 
+# Run unit tests with coverage
+pytest --cov=elm327_obdii --cov-report=term-missing
+
+# Run live network tests against OBDb and WiCAN (GITHUB_TOKEN recommended)
+GITHUB_TOKEN=... pytest -m network --run-network
+
+# Install and run pre-commit hooks (ruff, mypy, yamllint, markdownlint, codespell)
 python -m pip install pre-commit
 pre-commit install
 pre-commit run --all-files
-```
-
-### Live tests
-
-Some tests require network access to fetch live vehicle profiles from OBDb and WiCAN:
-
-```bash
-pytest --run-network
 ```
 
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE) for details.
 
-The test fixtures in `tests/fixtures/obdb_egolf/` are sourced from the
-[OBDb Volkswagen e-Golf repository](https://github.com/OBDb/Volkswagen-e-Golf)
-and are licensed under [CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
-See `tests/fixtures/obdb_egolf/README.md` for details.
+The offline test fixtures in `tests/fixtures/obdb_egolf/` are sourced from the [OBDb Volkswagen e-Golf repository](https://github.com/OBDb/Volkswagen-e-Golf) and are licensed under [CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See [tests/fixtures/obdb_egolf/README.md](tests/fixtures/obdb_egolf/README.md) for details.

@@ -1,12 +1,5 @@
 ---
-# https://github.com/actions/starter-workflows/blob/main/ci/python-publish.yml
-# This workflow will upload a Python Package to PyPI when a release is created
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python#publishing-to-package-registries
-
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
+# Upload the Python package to PyPI when a GitHub release is published.
 
 name: Upload Python Package
 
@@ -20,13 +13,31 @@ permissions:
 jobs:
   release-build:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          python-version: "3.12"
+          cache: 'pip'
+
+      - name: Verify release tag matches pyproject.toml version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -c '
+          import os, tomllib
+          tag_ver = os.environ["RELEASE_TAG"].lstrip("v")
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          assert tag_ver == pkg_ver, f"Tag {tag_ver!r} != pyproject {pkg_ver!r}"
+          '
+
+      - name: Run test suite
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+          pytest
 
       - name: Build release distributions
         run: |
@@ -44,20 +55,10 @@ jobs:
     needs:
       - release-build
     permissions:
-      # IMPORTANT: this permission is mandatory for trusted publishing
       id-token: write
-
-    # Dedicated environments with protections for publishing are strongly recommended.
-    # For more information, see: https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment#deployment-protection-rules
     environment:
       name: pypi
-      # OPTIONAL: uncomment and update to include your PyPI project URL in the deployment status:
-      # url: https://pypi.org/p/elm327_obdii
-      #
-      # ALTERNATIVE: if your GitHub Release name is the PyPI project version string
-      # ALTERNATIVE: exactly, uncomment the following line instead:
-      url: https://pypi.org/project/elm327_obdii/${{ github.event.release.name }}
-
+      url: https://pypi.org/p/elm327-obdii
     steps:
       - name: Retrieve release distributions
         uses: actions/download-artifact@v8

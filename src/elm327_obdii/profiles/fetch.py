@@ -1,6 +1,6 @@
 """Fetch WiCAN and OBDb vehicle profiles from their upstream sources.
 
-Pure-async helpers; takes an :class:`aiohttp.ClientSession` (HA-agnostic).
+Pure-async helpers; takes an :class:`aiohttp.ClientSession` (framework-agnostic).
 """
 
 import asyncio
@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
@@ -27,6 +28,18 @@ OBDB_REPO_DEFAULT_URL = (
     "https://raw.githubusercontent.com/OBDb/{repo}/"
     "refs/heads/main/signalsets/v3/default.json"
 )
+
+_GITHUB_API_HOST = "api.github.com"
+_USER_AGENT = "elm327-obdii"
+
+# Upper bounds to prevent runaway pagination or GitHub secondary rate limits.
+_OBDB_MAX_PAGES = 50
+_OBDB_PAGE_CONCURRENCY = 4
+_TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({500, 502, 503, 504})
+_RETRY_BACKOFF_SECONDS = 0.25
+
+# Valid GitHub repository slug characters (disallows '/', '?', '#', whitespace).
+_VALID_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # Multi-word OBDb makes that contain a hyphen in their repository name.
 _OBDB_MULTI_WORD_MAKES: dict[str, str] = {
@@ -48,14 +61,40 @@ def _github_api_headers(token: str | None = None) -> dict[str, str]:
     """Build HTTP headers for GitHub REST API requests."""
     headers = {
         "Accept": "application/vnd.github+json",
+        "User-Agent": _USER_AGENT,
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    resolved_token = (
-        token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    candidates = (token, os.environ.get("GITHUB_TOKEN"), os.environ.get("GH_TOKEN"))
+    resolved_token = next(
+        (c.strip() for c in candidates if isinstance(c, str) and c.strip()),
+        "",
     )
     if resolved_token:
         headers["Authorization"] = f"Bearer {resolved_token}"
     return headers
+
+
+def _is_allowed_github_api_url(url: str) -> bool:
+    """Return True if ``url`` targets the official GitHub REST API over HTTPS."""
+    parsed = urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname is not None
+        and parsed.hostname.lower() == _GITHUB_API_HOST
+        and parsed.port is None
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def _is_valid_repo_slug(slug: str) -> bool:
+    """Return True if ``slug`` is a safe single-segment GitHub repository name."""
+    return (
+        bool(slug)
+        and slug not in (".", "..")
+        and ".." not in slug
+        and _VALID_REPO_SLUG_RE.fullmatch(slug) is not None
+    )
 
 
 def parse_obdb_repo_name(repo_name: str) -> tuple[str, str] | None:
@@ -95,7 +134,7 @@ async def fetch_wican_profiles(session: ClientSession) -> dict[str, dict[str, An
     """
     try:
         async with session.get(
-            WICAN_PROFILES_URL, timeout=ClientTimeout(total=5)
+            WICAN_PROFILES_URL, timeout=ClientTimeout(total=15)
         ) as resp:
             if resp.status != 200:
                 _LOGGER.warning("WiCAN profile fetch returned status %s", resp.status)
@@ -106,37 +145,95 @@ async def fetch_wican_profiles(session: ClientSession) -> dict[str, dict[str, An
         ):
             _LOGGER.warning("WiCAN profile JSON has unexpected shape")
             return {}
-        return {car["car_model"]: car for car in data["cars"] if "car_model" in car}
+        profiles: dict[str, dict[str, Any]] = {}
+        for car in data["cars"]:
+            if not isinstance(car, dict):
+                continue
+            car_model = car.get("car_model")
+            if isinstance(car_model, str) and car_model:
+                profiles[car_model] = car
     except (ClientError, TimeoutError, ValueError) as err:
         _LOGGER.warning("Could not download WiCAN profiles: %s", err)
         return {}
+    else:
+        return profiles
 
 
 async def _fetch_obdb_repos_page(
     session: ClientSession,
     url: str,
     headers: dict[str, str],
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+    max_retries: int = 1,
 ) -> tuple[list[dict[str, Any]], str] | None:
     """Fetch one page of OBDb GitHub org repositories.
 
+    Retries transient 5xx responses up to ``max_retries`` times.
     Returns ``(items, link_header)`` or ``None`` on error.
     """
-    async with session.get(
-        url, headers=headers, timeout=ClientTimeout(total=15)
-    ) as resp:
-        if resp.status != 200:
-            if resp.status == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
-                _LOGGER.warning(
-                    "GitHub API rate limit exceeded while listing OBDb repositories"
-                )
-            else:
-                _LOGGER.warning("OBDb repo list fetch returned status %s", resp.status)
-            return None
-        data = await resp.json(content_type=None)
-        if not isinstance(data, list):
-            _LOGGER.warning("OBDb repo list JSON is not a list")
-            return None
-        return (data, resp.headers.get("Link", ""))
+
+    async def _attempt_once() -> tuple[int, list[dict[str, Any]] | None, str]:
+        async with session.get(
+            url, headers=headers, timeout=ClientTimeout(total=15)
+        ) as resp:
+            if resp.status != 200:
+                if resp.status == 429 or (
+                    resp.status == 403
+                    and (
+                        resp.headers.get("X-RateLimit-Remaining") == "0"
+                        or "Retry-After" in resp.headers
+                    )
+                ):
+                    _LOGGER.warning(
+                        "GitHub API rate limit exceeded (HTTP %s) while listing "
+                        "OBDb repositories; set GITHUB_TOKEN to raise the limit",
+                        resp.status,
+                    )
+                elif resp.status not in _TRANSIENT_HTTP_STATUSES:
+                    _LOGGER.warning(
+                        "OBDb repo list fetch returned status %s", resp.status
+                    )
+                return (resp.status, None, "")
+            data = await resp.json(content_type=None)
+            if not isinstance(data, list):
+                _LOGGER.warning("OBDb repo list JSON is not a list")
+                return (resp.status, None, "")
+            return (resp.status, data, resp.headers.get("Link", ""))
+
+    for attempt in range(max_retries + 1):
+        if semaphore is not None:
+            async with semaphore:
+                status, data, link = await _attempt_once()
+        else:
+            status, data, link = await _attempt_once()
+
+        if data is not None:
+            return (data, link)
+        if status in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+            _LOGGER.debug(
+                "Retrying OBDb repo list page after transient HTTP %s", status
+            )
+            await asyncio.sleep(_RETRY_BACKOFF_SECONDS * (attempt + 1))
+            continue
+        if status in _TRANSIENT_HTTP_STATUSES:
+            _LOGGER.warning("OBDb repo list fetch returned status %s", status)
+        return None
+    return None
+
+
+async def _gather_or_cancel(
+    tasks: list[asyncio.Task[tuple[list[dict[str, Any]], str] | None]],
+) -> list[tuple[list[dict[str, Any]], str] | None]:
+    """Await all page tasks, cancelling remaining siblings on first failure."""
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def fetch_obdb_vehicles(
@@ -147,9 +244,9 @@ async def fetch_obdb_vehicles(
     """Fetch available OBDb vehicles from GitHub and return ``{(make, model): repo}``.
 
     Lists public, non-archived repositories in the ``OBDb`` GitHub
-    organization (paginating concurrently when multiple pages exist),
-    filters out non-vehicle and make-only repositories, and normalizes
-    case-variant make names (e.g. ``FIAT`` / ``Fiat``).
+    organization (paginating with bounded concurrency when multiple
+    pages exist), filters out non-vehicle and make-only repositories,
+    and normalizes case-variant make names (e.g. ``FIAT`` / ``Fiat``).
 
     If ``token`` is omitted, uses ``GITHUB_TOKEN`` or ``GH_TOKEN`` from
     the environment when set to avoid GitHub's unauthenticated rate limit.
@@ -166,28 +263,59 @@ async def fetch_obdb_vehicles(
 
         last_match = _LINK_LAST_PAGE_RE.search(link_header)
         if last_match:
-            last_page = int(last_match.group(1))
+            raw_last_page = int(last_match.group(1))
+            if raw_last_page > _OBDB_MAX_PAGES:
+                _LOGGER.warning(
+                    "OBDb repo list reported %s pages; capping at %s",
+                    raw_last_page,
+                    _OBDB_MAX_PAGES,
+                )
+            last_page = min(raw_last_page, _OBDB_MAX_PAGES)
             if last_page > 1:
+                semaphore = asyncio.Semaphore(_OBDB_PAGE_CONCURRENCY)
                 page_urls = [
                     f"{OBDB_REPOS_URL}?per_page=100&type=public&page={page}"
                     for page in range(2, last_page + 1)
                 ]
-                results = await asyncio.gather(
-                    *(
-                        _fetch_obdb_repos_page(session, url, headers)
-                        for url in page_urls
+                tasks = [
+                    asyncio.create_task(
+                        _fetch_obdb_repos_page(
+                            session, url, headers, semaphore=semaphore
+                        )
                     )
-                )
+                    for url in page_urls
+                ]
+                results = await _gather_or_cancel(tasks)
                 for page_result in results:
                     if page_result is None:
                         return {}
                     all_repos.extend(page_result[0])
         else:
+            visited: set[str] = {first_url}
+            pages_fetched = 1
             next_match = _LINK_NEXT_URL_RE.search(link_header)
             while next_match:
-                next_page = await _fetch_obdb_repos_page(
-                    session, next_match.group(1), headers
-                )
+                next_url = next_match.group(1)
+                if not _is_allowed_github_api_url(next_url):
+                    _LOGGER.warning(
+                        "Refusing to follow untrusted Link rel='next' URL: %s",
+                        next_url,
+                    )
+                    return {}
+                if next_url in visited:
+                    _LOGGER.warning(
+                        "Detected pagination cycle at Link rel='next' URL: %s",
+                        next_url,
+                    )
+                    break
+                if pages_fetched >= _OBDB_MAX_PAGES:
+                    _LOGGER.warning(
+                        "Stopping OBDb pagination after %s pages", _OBDB_MAX_PAGES
+                    )
+                    break
+                visited.add(next_url)
+                pages_fetched += 1
+                next_page = await _fetch_obdb_repos_page(session, next_url, headers)
                 if next_page is None:
                     return {}
                 page_items, next_link = next_page
@@ -202,7 +330,7 @@ async def fetch_obdb_vehicles(
     canonical_makes: dict[str, str] = {}
     raw_models: list[tuple[str, str, str]] = []
     for item in all_repos:
-        if not isinstance(item, dict) or item.get("archived"):
+        if not isinstance(item, dict) or item.get("archived") or item.get("disabled"):
             continue
         repo_name = item.get("name")
         if not isinstance(repo_name, str):
@@ -250,11 +378,14 @@ def obdb_repo_name(make: str, model: str) -> str:
 
     OBDb repos are named ``<Make>-<Model>`` with spaces replaced by
     hyphens, e.g. ``Volkswagen-e-Golf``, ``Hyundai-IONIQ-5``.
-    When model is empty (e.g. ``VauxhallOpel``), the repo name is
-    just the make with no trailing hyphen.
+    When either ``make`` or ``model`` is empty, returns the non-empty
+    segment with no leading or trailing hyphen.
     """
-    name = f"{make}-{model}".replace(" ", "-")
-    return name.rstrip("-")
+    make_clean = make.strip().replace(" ", "-").strip("-")
+    model_clean = model.strip().replace(" ", "-").strip("-")
+    if make_clean and model_clean:
+        return f"{make_clean}-{model_clean}"
+    return make_clean or model_clean
 
 
 async def fetch_obdb_repo_default_json(
@@ -271,23 +402,28 @@ async def fetch_obdb_repo_default_json(
     and ``filter`` (model-year applicability). Returns ``None`` on any
     failure.
     """
-    repo_slug = repo or obdb_repo_name(make, model)
-    url = OBDB_REPO_DEFAULT_URL.format(repo=repo_slug)
+    repo_slug = (
+        repo.strip() if isinstance(repo, str) and repo.strip() else ""
+    ) or obdb_repo_name(make, model)
+    if not _is_valid_repo_slug(repo_slug):
+        _LOGGER.warning("Invalid OBDb repository slug: %r", repo_slug)
+        return None
+    url = OBDB_REPO_DEFAULT_URL.format(repo=quote(repo_slug, safe=""))
     try:
         async with session.get(url, timeout=ClientTimeout(total=10)) as resp:
             if resp.status != 200:
-                _LOGGER.debug(
+                _LOGGER.warning(
                     "OBDb repo %s returned status %s",
                     repo_slug,
                     resp.status,
                 )
                 return None
             data = await resp.json(content_type=None)
-        if not isinstance(data, dict) or "commands" not in data:
-            _LOGGER.debug("OBDb repo %s JSON has unexpected shape", repo_slug)
+        if not isinstance(data, dict) or not isinstance(data.get("commands"), list):
+            _LOGGER.warning("OBDb repo %s JSON has unexpected shape", repo_slug)
             return None
     except (ClientError, TimeoutError, ValueError) as err:
-        _LOGGER.debug("Could not download OBDb repo %s: %s", repo_slug, err)
+        _LOGGER.warning("Could not download OBDb repo %s: %s", repo_slug, err)
         return None
     else:
         return data

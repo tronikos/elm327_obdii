@@ -1,6 +1,9 @@
 ---
 extends: default
 
+ignore:
+  - tests/fixtures/
+
 rules:
   line-length:
     level: warning

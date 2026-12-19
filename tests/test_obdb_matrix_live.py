@@ -1,20 +1,17 @@
-"""End-to-end test: fetch the live OBDb catalog and vehicle signalsets from GitHub.
+"""End-to-end network tests: fetch the live OBDb catalog and vehicle signalsets.
 
 Verifies the OBDb GitHub organization catalog parses cleanly and that a
 diverse sample of per-vehicle ``signalsets/v3/default.json`` profiles
-import and pass ``validate_fmt()`` without error. This test is **ignored**
-by default (marked ``@pytest.mark.network``) because it requires network
-access to GitHub. Run it with:
+import and pass ``validate_fmt()`` without error.
 
-    pytest tests/test_obdb_matrix_live.py -m network
+Run with::
 
-or
-
-    pytest tests/test_obdb_matrix_live.py --run-network
+    pytest -m network --run-network tests/test_obdb_matrix_live.py
 """
 
+from __future__ import annotations
+
 import asyncio
-import logging
 
 import aiohttp
 import pytest
@@ -26,8 +23,6 @@ from elm327_obdii import (
     import_obdb_profile,
 )
 from elm327_obdii._core.fmt_evaluator import validate_fmt
-
-_LOGGER = logging.getLogger(__name__)
 
 network = pytest.mark.network
 run_network = pytest.mark.skipif(
@@ -68,33 +63,25 @@ _SAMPLE_VEHICLES: list[tuple[str, str]] = [
 
 @network
 @run_network
-def test_fetch_and_parse_all_obdb_vehicles() -> None:
-    """Fetch a diverse set of OBDb repo signalsets and validate every fmt.
+async def test_fetch_and_parse_all_obdb_vehicles() -> None:
+    """Fetch a diverse set of OBDb repo signalsets and validate every fmt."""
+    semaphore = asyncio.Semaphore(8)
 
-    This test:
-      1. Concurrently downloads ``signalsets/v3/default.json`` for each
-         sample vehicle from ``raw.githubusercontent.com/OBDb``.
-      2. Runs ``import_obdb_profile()`` on each vehicle.
-      3. Validates every translated ``fmt`` via ``validate_fmt()``.
-      4. Asserts every sampled vehicle parsed with custom PIDs and zero errors.
-    """
-
-    async def _fetch_all() -> list[tuple[str, str, dict | None]]:
-        async with aiohttp.ClientSession() as session:
-            results = await asyncio.gather(
-                *(
-                    fetch_obdb_repo_default_json(session, make, model)
-                    for make, model in _SAMPLE_VEHICLES
-                )
+    async def _fetch_one(
+        session: aiohttp.ClientSession, make: str, model: str
+    ) -> tuple[str, str, dict | None]:
+        async with semaphore:
+            return (
+                make,
+                model,
+                await fetch_obdb_repo_default_json(session, make, model),
             )
-        return [
-            (make, model, repo_default)
-            for (make, model), repo_default in zip(
-                _SAMPLE_VEHICLES, results, strict=True
-            )
-        ]
 
-    fetched = asyncio.run(_fetch_all())
+    async with aiohttp.ClientSession() as session:
+        fetched = await asyncio.gather(
+            *(_fetch_one(session, make, model) for make, model in _SAMPLE_VEHICLES)
+        )
+
     parsed_count = 0
     errors: list[str] = []
 
@@ -136,18 +123,12 @@ def test_fetch_and_parse_all_obdb_vehicles() -> None:
 
 @network
 @run_network
-def test_obdb_matrix_shape_stable() -> None:
+async def test_obdb_matrix_shape_stable() -> None:
     """Sanity-check the OBDb GitHub vehicle catalog and compat matrix wrapper."""
+    async with aiohttp.ClientSession() as session:
+        vehicles = await fetch_obdb_vehicles(session)
+        matrix = await fetch_obdb_matrix(session)
 
-    async def _fetch() -> tuple[
-        dict[tuple[str, str], str], dict[tuple[str, str], list]
-    ]:
-        async with aiohttp.ClientSession() as session:
-            vehicles = await fetch_obdb_vehicles(session)
-            matrix = await fetch_obdb_matrix(session)
-            return vehicles, matrix
-
-    vehicles, matrix = asyncio.run(_fetch())
     assert len(vehicles) >= 500, f"Expected 500+ OBDb vehicles, got {len(vehicles)}"
     assert set(matrix.keys()) == set(vehicles.keys())
 

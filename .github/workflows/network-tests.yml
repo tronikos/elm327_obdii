@@ -6,9 +6,13 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository code
         uses: actions/checkout@v7
@@ -27,4 +31,4 @@ jobs:
       - name: Run network tests
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: pytest --run-network
+        run: pytest -m network --run-network

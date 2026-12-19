@@ -1,34 +1,37 @@
 """Profile importer interface.
 
-Each upstream profile format (WiCAN JSON, future Torque CSV, future
-RealDash XML) gets one importer module that knows the upstream schema
-shape. Everything downstream works only with the
+Each upstream profile format (OBDb signalsets, WiCAN JSON, or future
+community formats) gets one importer module that knows the upstream
+schema shape. Everything downstream works only with the
 :class:`elm327_obdii.ProfileConfig` produced by the importer, never
-with the raw upstream dict.
+with the raw upstream payload.
 """
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from .._core.schema import ProfileConfig
 
 
+@runtime_checkable
 class ProfileImporter(Protocol):
-    """An importer translates some external profile format into ProfileConfig.
+    """An importer translates an external profile format into :class:`ProfileConfig`.
 
     Implementations are responsible for:
 
-      - **Reverse de-duplication**: any parameter that maps to a
-        standard Mode 01 PID must be promoted to ``standard_pids`` and
-        dropped from ``custom_pids``. The match is on address (mode +
-        query hex), not on formula text - see the wican importer for
-        a concrete implementation.
+      - **Reverse de-duplication**: where applicable (e.g. WiCAN), any
+        parameter that maps to a standard Mode 01 PID on default CAN
+        addressing is promoted to ``standard_pids`` and dropped from
+        ``custom_pids``.
 
-      - **Formula translation**: the upstream notation (e.g. WiCAN's
-        ``[B5:B6]``) is converted to canonical notation (``B(5, 6)``).
+      - **Formula translation**: upstream formula expressions or format
+        definitions are converted into the structured ``fmt`` dict
+        evaluated by :mod:`elm327_obdii._core.fmt_evaluator` (clean-payload
+        bit offset ``bix``, bit length ``len``, linear scaling, signedness,
+        byte order, bounds, and enumerations).
 
-      - **Header/init extraction**: the upstream's init-strings are
-        parsed into the structured ``can_header`` / ``can_filter`` /
-        ``init_extra`` fields on :class:`CustomPid`, so the scheduler
+      - **Header/init extraction**: upstream addressing and init strings
+        are parsed into the structured ``can_header`` / ``can_filter`` /
+        ``init_extra`` fields on :class:`CustomPid`, so the query scheduler
         can group on them as real values.
     """
 
@@ -36,7 +39,7 @@ class ProfileImporter(Protocol):
         """Return True if this importer recognizes the input shape.
 
         Used by a registry/dispatcher that tries multiple importers
-        against the same raw input. Cheap structural check only - do
+        against the same raw input. Cheap structural check only — do
         not validate the full payload here.
         """
 
@@ -44,7 +47,8 @@ class ProfileImporter(Protocol):
         """Translate ``raw`` into a :class:`ProfileConfig`.
 
         Raises :class:`ValueError` if ``raw`` is not a shape this
-        importer can handle. Should never raise on a single bad PID -
-        skip it and continue, so one malformed entry doesn't lose the
-        whole profile.
+        importer can handle (i.e. :meth:`can_handle` returns ``False``).
+        Should never raise on a single bad PID or parameter — skip it
+        and continue so one malformed entry doesn't lose the whole
+        profile.
         """

@@ -1,33 +1,19 @@
-"""End-to-end test: fetch the live WiCAN ``vehicle_profiles.json``.
+"""End-to-end network tests: fetch the live WiCAN ``vehicle_profiles.json``.
 
-Verify every car profile parses without error. This test is **ignored**
-by default (marked ``@pytest.mark.network``) because it requires
-network access to GitHub and depends on the upstream repo being
-available. Run it explicitly with:
+Verifies every car profile parses without error and passes ``validate_fmt()``.
 
-    pytest tests/test_wican_profiles_live.py -m network
+Run with::
 
-or
-
-    pytest tests/test_wican_profiles_live.py --run-network
-
-The test downloads the same URL the integration's config-flow
-``fetch_wican_profiles`` uses, then runs every car through
-``import_wican_profile`` to catch any profile that would crash the
-importer - a regression in formula translation, init-string parsing, or
-the reverse de-dup logic.
+    pytest -m network --run-network tests/test_wican_profiles_live.py
 """
 
-import asyncio
-import logging
+from __future__ import annotations
 
 import aiohttp
 import pytest
 
-from elm327_obdii import WICAN_PROFILES_URL, import_wican_profile
+from elm327_obdii import WICAN_PROFILES_URL, fetch_wican_profiles, import_wican_profile
 from elm327_obdii._core.fmt_evaluator import validate_fmt
-
-_LOGGER = logging.getLogger(__name__)
 
 network = pytest.mark.network
 run_network = pytest.mark.skipif(
@@ -38,44 +24,21 @@ run_network = pytest.mark.skipif(
 
 @network
 @run_network
-def test_fetch_and_parse_all_wican_profiles() -> None:
-    """Fetch vehicle_profiles.json and parse every car profile.
+async def test_fetch_and_parse_all_wican_profiles() -> None:
+    """Fetch vehicle_profiles.json via fetch_wican_profiles and parse every car."""
+    async with aiohttp.ClientSession() as session:
+        profiles = await fetch_wican_profiles(session)
 
-    This is the ignored test required by Q7. It:
-      1. Downloads WICAN_PROFILES_URL (the same URL the config flow uses).
-      2. Iterates every car in ``data["cars"]``.
-      3. Runs ``import_wican_profile(car)`` - must not raise.
-      4. Validates every translated formula via ``validate_formula``.
-      5. Asserts at least 50 cars parsed (regression guard).
+    assert len(profiles) >= 50, (
+        f"Expected at least 50 WiCAN car profiles, got {len(profiles)}"
+    )
 
-    Failures here mean either:
-      - The upstream WiCAN profile schema changed (the importer needs updating).
-      - A formula translation bug was introduced.
-      - A new profile uses a notation the importer doesn't handle.
-    """
-
-    async def _fetch() -> dict:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(WICAN_PROFILES_URL) as resp,
-        ):
-            assert resp.status == 200, f"HTTP {resp.status}"
-            return await resp.json(content_type=None)
-
-    data = asyncio.run(_fetch())
-    assert isinstance(data, dict), "Top-level JSON is not a dict"
-    assert "cars" in data, "Missing 'cars' key"
-    assert isinstance(data["cars"], list), "'cars' is not a list"
-
-    cars = data["cars"]
     parsed_count = 0
     errors: list[str] = []
 
-    for car in cars:
-        car_model = car.get("car_model", "unknown")
+    for car_model, car in profiles.items():
         try:
             profile = import_wican_profile(car)
-            # Validate every translated fmt.
             for pid in profile.custom_pids:
                 try:
                     validate_fmt(pid.fmt)
@@ -88,17 +51,14 @@ def test_fetch_and_parse_all_wican_profiles() -> None:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{car_model}: import raised {type(exc).__name__}: {exc}")
 
-    # Regression guard: the upstream repo has ~77 cars; if we parsed
-    # fewer than 50, something broke.
     assert parsed_count >= 50, (
-        f"Only parsed {parsed_count} of {len(cars)} car profiles - "
+        f"Only parsed {parsed_count} of {len(profiles)} car profiles - "
         f"check the importer against the latest WiCAN schema"
     )
 
-    # Report all errors at once for easy debugging.
     if errors:
         pytest.fail(
-            f"{len(errors)} errors across {len(cars)} profiles:\n"
+            f"{len(errors)} errors across {len(profiles)} profiles:\n"
             + "\n".join(f"  - {e}" for e in errors[:20])
             + (f"\n  ... and {len(errors) - 20} more" if len(errors) > 20 else "")
         )
@@ -106,22 +66,18 @@ def test_fetch_and_parse_all_wican_profiles() -> None:
 
 @network
 @run_network
-def test_wican_profiles_shape_stable() -> None:
-    """Sanity-check the top-level shape of vehicle_profiles.json.
+async def test_wican_profiles_shape_stable() -> None:
+    """Sanity-check the top-level shape of vehicle_profiles.json."""
+    async with (
+        aiohttp.ClientSession() as session,
+        session.get(
+            WICAN_PROFILES_URL, timeout=aiohttp.ClientTimeout(total=15)
+        ) as resp,
+    ):
+        assert resp.status == 200
+        data = await resp.json(content_type=None)
 
-    Catches breaking changes in the upstream JSON structure (e.g. if
-    ``cars`` is renamed or the URL starts returning a different format).
-    """
-
-    async def _fetch() -> dict:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(WICAN_PROFILES_URL) as resp,
-        ):
-            assert resp.status == 200
-            return await resp.json(content_type=None)
-
-    data = asyncio.run(_fetch())
+    assert isinstance(data, dict)
     assert "cars" in data
     assert isinstance(data["cars"], list)
     assert len(data["cars"]) > 0
