@@ -14,23 +14,27 @@ Config-flow probing:
     :func:`probe_adapter`, :class:`ConnectionTestResult`,
     :func:`async_get_characteristics`
 
-Schema / types:
+Schema / types & formula evaluation:
     :class:`ProfileConfig`, :class:`CustomPid`,
-    :class:`FmtValidationError`
+    :class:`FmtValidationError`, :func:`validate_fmt`,
+    :func:`evaluate_fmt`, :func:`make_fmt_evaluator`
 
 Profile management:
     :func:`fetch_wican_profiles`, :func:`import_wican_profile`,
+    :data:`WICAN_PROFILES_URL`,
     :func:`fetch_obdb_vehicles`, :func:`fetch_obdb_matrix`,
     :func:`fetch_obdb_repo_default_json`, :func:`parse_obdb_repo_name`,
-    :func:`extract_obdb_model_years`, :func:`import_obdb_profile`,
-    :data:`OBDB_REPOS_URL`, :data:`OBDB_REPO_DEFAULT_URL`
+    :func:`obdb_repo_name`, :func:`extract_obdb_model_years`,
+    :func:`import_obdb_profile`, :data:`OBDB_REPOS_URL`,
+    :data:`OBDB_REPO_DEFAULT_URL`
 
 Config-flow UI helpers (produce plain dicts, no HA coupling):
     :func:`is_hex`, :func:`as_float`,
     :func:`pid_to_form_defaults`, :func:`empty_form_defaults`,
-    :func:`user_input_to_form_defaults`,
-    :func:`standard_pid_options`, :func:`all_known_standard_pid_names`,
-    :data:`RECOMMENDED_DEFAULTS`
+    :func:`user_input_to_form_defaults`, :func:`form_input_to_fmt`,
+    :func:`form_input_to_fmt_from_hybrid`, :func:`parse_formula_string`,
+    :func:`fmt_to_string`, :func:`standard_pid_options`,
+    :func:`all_known_standard_pid_names`, :data:`RECOMMENDED_DEFAULTS`
 
 Entity-metadata heuristics + value formatting (HA-agnostic - return
 strings, not HA enums):
@@ -62,6 +66,10 @@ from .formatting import format_sensor_value
 from .forms import (
     all_known_standard_pid_names,
     empty_form_defaults,
+    fmt_to_string,
+    form_input_to_fmt,
+    form_input_to_fmt_from_hybrid,
+    parse_formula_string,
     pid_to_form_defaults,
     standard_pid_options,
     user_input_to_form_defaults,
@@ -76,6 +84,7 @@ from .profiles.fetch import (
     fetch_obdb_repo_default_json,
     fetch_obdb_vehicles,
     fetch_wican_profiles,
+    obdb_repo_name,
     parse_obdb_repo_name,
 )
 from .profiles.obdb import extract_obdb_model_years, import_obdb_profile
@@ -107,6 +116,9 @@ __all__ = [
     "fetch_obdb_repo_default_json",
     "fetch_obdb_vehicles",
     "fetch_wican_profiles",
+    "fmt_to_string",
+    "form_input_to_fmt",
+    "form_input_to_fmt_from_hybrid",
     "format_sensor_value",
     "get_list_of_units",
     "get_standard_command",
@@ -114,6 +126,8 @@ __all__ = [
     "import_wican_profile",
     "is_hex",
     "make_fmt_evaluator",
+    "obdb_repo_name",
+    "parse_formula_string",
     "parse_obdb_repo_name",
     "pid_to_form_defaults",
     "probe_adapter",

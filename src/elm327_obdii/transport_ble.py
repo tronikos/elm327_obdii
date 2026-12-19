@@ -20,7 +20,7 @@ import logging
 from threading import Event, Lock
 from time import monotonic
 from types import TracebackType
-from typing import Any, Self, override
+from typing import Any, Final, Self, override
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
@@ -31,6 +31,23 @@ from obdii.basetypes import MISSING
 from obdii.transports.transport_base import TransportBase
 
 _LOGGER = logging.getLogger(__name__)
+
+# Cap buffered unsolicited BLE notifications while idle (well above the
+# 4095-byte ISO 15765-2 multi-frame maximum).
+_MAX_BUFFER_SIZE: Final[int] = 65536
+
+# Standard BLE SIG services known to cause false-positive matches during
+# dynamic fallback discovery: Generic Access (0x1800), Generic Attribute
+# (0x1801), Device Information (0x180A), Battery Service (0x180F).
+# Do NOT skip 0x18F0 - that's a common OBD-II adapter service UUID.
+_IGNORED_SIG_SERVICES: Final[frozenset[str]] = frozenset(
+    {
+        "00001800-0000-1000-8000-00805f9b34fb",  # Generic Access
+        "00001801-0000-1000-8000-00805f9b34fb",  # Generic Attribute
+        "0000180a-0000-1000-8000-00805f9b34fb",  # Device Information
+        "0000180f-0000-1000-8000-00805f9b34fb",  # Battery Service
+    }
+)
 
 
 class TransportError(RuntimeError):
@@ -52,6 +69,8 @@ class TransportBLE(TransportBase):
         uuid_read: str = MISSING,
         timeout: float = 10.0,
         loop: asyncio.AbstractEventLoop | None = None,
+        *,
+        connect_timeout: float | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the BLE transport."""
@@ -65,11 +84,13 @@ class TransportBLE(TransportBase):
             "uuid_write": uuid_write,
             "uuid_read": uuid_read,
             "timeout": timeout,
+            "connect_timeout": timeout if connect_timeout is None else connect_timeout,
             **kwargs,
         }
 
         self._ble_device = ble_device
         self._ble_conn: BleakClient | None = None
+        self._notifying = False
         self._buffer = bytearray()
         self._lock = Lock()
         self._data_ready = Event()
@@ -80,13 +101,30 @@ class TransportBLE(TransportBase):
         """Return representation of TransportBLE."""
         return f"<TransportBLE {self._ble_device}>"
 
-    def _run_coro(self, coro: Coroutine[Any, Any, Any]) -> Any:
+    def _run_coro(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        *,
+        timeout: float | None = None,
+    ) -> Any:
         """Run a coroutine thread-safely in the specified loop."""
-        if self._loop is None:
+        if self._loop is None or self._loop.is_closed() or not self._loop.is_running():
+            coro.close()
             raise TransportError("Event loop is not running.")
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is self._loop:
+            coro.close()
+            raise TransportError(
+                "Cannot call blocking TransportBLE method from the event loop thread."
+            )
+
+        op_timeout = self.config["timeout"] if timeout is None else timeout
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
-            return future.result(timeout=self.config["timeout"])
+            return future.result(timeout=op_timeout)
         except (TimeoutError, concurrent.futures.TimeoutError) as exc:
             future.cancel()
             raise TimeoutError("BLE operation timed out") from exc
@@ -95,7 +133,116 @@ class TransportBLE(TransportBase):
         """Handle incoming notify notifications from BLE device."""
         with self._lock:
             self._buffer.extend(data)
-        self._data_ready.set()
+            if len(self._buffer) > _MAX_BUFFER_SIZE:
+                overflow = len(self._buffer) - _MAX_BUFFER_SIZE
+                del self._buffer[:overflow]
+                _LOGGER.warning(
+                    "BLE receive buffer exceeded %d bytes; dropped %d oldest bytes",
+                    _MAX_BUFFER_SIZE,
+                    overflow,
+                )
+            self._data_ready.set()
+
+    def _disconnected_callback(self, _client: BleakClient) -> None:
+        """Wake any blocked reader immediately when the BLE link drops."""
+        _LOGGER.debug(
+            "BLE device %s (%s) disconnected",
+            self._ble_device.name,
+            self._ble_device.address,
+        )
+        with self._lock:
+            self._notifying = False
+            self._data_ready.set()
+
+    @staticmethod
+    def _discover_characteristics(
+        services: BleakGATTServiceCollection,
+        configured_write: str,
+        configured_read: str,
+    ) -> tuple[str | None, str | None]:
+        """Find write and read characteristic UUIDs (exact match, then fallback)."""
+        write_char: str | None = None
+        read_char: str | None = None
+
+        # 1. Try the configured UUIDs first (exact match, case-insensitive).
+        if configured_write or configured_read:
+            for service in services:
+                for char in service.characteristics:
+                    char_uuid_lower = char.uuid.lower()
+                    if configured_write and char_uuid_lower == configured_write:
+                        write_char = char.uuid
+                    if configured_read and char_uuid_lower == configured_read:
+                        read_char = char.uuid
+
+        if write_char and read_char:
+            return write_char, read_char
+
+        # 2. Dynamic discovery fallback for adapters with non-standard UUIDs.
+        _LOGGER.debug(
+            "Configured characteristics not found - attempting dynamic discovery"
+        )
+        non_sig_services = [
+            service
+            for service in services
+            if service.uuid.lower() not in _IGNORED_SIG_SERVICES
+        ]
+
+        # 2a. Prefer a single non-SIG service offering BOTH write and notify/indicate.
+        for service in non_sig_services:
+            svc_write: str | None = None
+            svc_read: str | None = None
+            for char in service.characteristics:
+                props = char.properties
+                if not svc_write and (
+                    "write" in props or "write-without-response" in props
+                ):
+                    svc_write = char.uuid
+                if not svc_read and ("notify" in props or "indicate" in props):
+                    svc_read = char.uuid
+            if svc_write and svc_read:
+                write_char = write_char or svc_write
+                read_char = read_char or svc_read
+                _LOGGER.debug(
+                    "Auto-discovered paired characteristics in service %s: "
+                    "write=%s, read=%s",
+                    service.uuid,
+                    write_char,
+                    read_char,
+                )
+                return write_char, read_char
+
+        # 2b. Cross-service fallback if no single service provides both.
+        for service in non_sig_services:
+            for char in service.characteristics:
+                props = char.properties
+                if not write_char and (
+                    "write" in props or "write-without-response" in props
+                ):
+                    write_char = char.uuid
+                    _LOGGER.debug(
+                        "Auto-discovered write characteristic: %s", write_char
+                    )
+                if not read_char and ("notify" in props or "indicate" in props):
+                    read_char = char.uuid
+                    _LOGGER.debug("Auto-discovered read characteristic: %s", read_char)
+
+        return write_char, read_char
+
+    def _resolve_and_store_uuids(self, services: BleakGATTServiceCollection) -> None:
+        """Locate GATT read/write characteristics and persist their UUIDs."""
+        configured_write = str(self.config.get("uuid_write") or "").lower()
+        configured_read = str(self.config.get("uuid_read") or "").lower()
+        write_char, read_char = self._discover_characteristics(
+            services, configured_write, configured_read
+        )
+        if not write_char or not read_char:
+            raise TransportError(
+                "Could not locate compatible Read/Write GATT characteristics. "
+                "Verify the adapter UUIDs or try a different BLE serial profile."
+            )
+        # Persist discovered UUIDs so subsequent connect() calls skip re-discovery.
+        self.config["uuid_write"] = write_char
+        self.config["uuid_read"] = read_char
 
     async def async_connect(self) -> None:
         """Establish BLE connection and enable notify descriptors."""
@@ -105,94 +252,52 @@ class TransportBLE(TransportBase):
             self._ble_device.address,
         )
 
-        # Explicitly clear old buffer state to prevent bleeding cross-sessions
+        # Clean up any previously open connection before reconnecting.
+        if self._ble_conn is not None:
+            await self.async_close()
+
+        # Explicitly clear old buffer state to prevent bleeding cross-sessions.
         with self._lock:
             self._buffer.clear()
-        self._data_ready.clear()
+            self._data_ready.clear()
 
-        self._ble_conn = await establish_connection(
+        client = await establish_connection(
             BleakClientWithServiceCache,
             self._ble_device,
             self._ble_device.name or "Unknown Device",
+            disconnected_callback=self._disconnected_callback,
             max_attempts=3,
         )
-
-        services = self._ble_conn.services
-        write_char: str | None = None
-        read_char: str | None = None
-
-        # 1. Try the configured UUIDs first (exact match, case-insensitive).
-        for service in services:
-            for char in service.characteristics:
-                if char.uuid.lower() == self.config.get("uuid_write", "").lower():
-                    write_char = char.uuid
-                if char.uuid.lower() == self.config.get("uuid_read", "").lower():
-                    read_char = char.uuid
-
-        # 2. Dynamic discovery fallback for adapters with non-standard UUIDs.
-        if not write_char or not read_char:
-            _LOGGER.debug(
-                "Configured characteristics not found - attempting dynamic discovery"
-            )
-            for service in services:
-                # Skip standard BLE SIG services known to cause false-positive
-                # matches during fallback discovery: Generic Access (0x1800),
-                # Generic Attribute (0x1801), Device Information (0x180A),
-                # Battery Service (0x180F). Do NOT skip 0x18F0 - that's a
-                # common OBD-II adapter service UUID.
-                service_uuid = service.uuid.lower()
-                if service_uuid in (
-                    "00001800-0000-1000-8000-00805f9b34fb",  # Generic Access
-                    "00001801-0000-1000-8000-00805f9b34fb",  # Generic Attribute
-                    "0000180a-0000-1000-8000-00805f9b34fb",  # Device Information
-                    "0000180f-0000-1000-8000-00805f9b34fb",  # Battery Service
-                ):
-                    continue
-                for char in service.characteristics:
-                    props = char.properties
-                    if not write_char and (
-                        "write" in props or "write-without-response" in props
-                    ):
-                        write_char = char.uuid
-                        _LOGGER.debug(
-                            "Auto-discovered write characteristic: %s", write_char
-                        )
-                    if not read_char and ("notify" in props or "indicate" in props):
-                        read_char = char.uuid
-                        _LOGGER.debug(
-                            "Auto-discovered read characteristic: %s", read_char
-                        )
-
-        if not write_char or not read_char:
-            await self.async_close()
-            raise TransportError(
-                "Could not locate compatible Read/Write GATT characteristics. "
-                "Verify the adapter UUIDs or try a different BLE serial profile."
-            )
-
-        # Persist discovered UUIDs so subsequent connect() calls skip re-discovery.
-        self.config["uuid_write"] = write_char
-        self.config["uuid_read"] = read_char
+        self._ble_conn = client
 
         try:
-            await self._ble_conn.start_notify(
-                self.config["uuid_read"], self._notify_callback
-            )
+            self._resolve_and_store_uuids(client.services)
+            await client.start_notify(self.config["uuid_read"], self._notify_callback)
+            self._notifying = True
         except BaseException:
             await self.async_close()
             raise
 
     async def async_close(self) -> None:
         """Gracefully disconnect from BLE peripheral."""
-        if self._ble_conn:
-            try:
-                if self._ble_conn.is_connected:
+        conn = self._ble_conn
+        was_notifying = self._notifying
+        if conn is None:
+            return
+        try:
+            if conn.is_connected:
+                try:
+                    if was_notifying:
+                        with contextlib.suppress(BleakError, OSError, TransportError):
+                            await conn.stop_notify(self.config["uuid_read"])
+                finally:
                     with contextlib.suppress(BleakError, OSError, TransportError):
-                        await self._ble_conn.stop_notify(self.config["uuid_read"])
-                    with contextlib.suppress(BleakError, OSError, TransportError):
-                        await self._ble_conn.disconnect()
-            finally:
-                self._ble_conn = None
+                        await conn.disconnect()
+        finally:
+            self._ble_conn = None
+            with self._lock:
+                self._notifying = False
+                self._data_ready.set()
 
     async def _write(self, query: bytes) -> None:
         """Write query bytes to GATT character representation."""
@@ -217,26 +322,41 @@ class TransportBLE(TransportBase):
             self._loop = loop
 
         try:
-            self._run_coro(self.async_connect())
-        except Exception:
-            self.close()  # Cleanup on failure
+            self._run_coro(
+                self.async_connect(),
+                timeout=self.config.get("connect_timeout", self.config["timeout"]),
+            )
+        except BaseException:
+            self.close()  # Cleanup on failure or interruption
             raise
 
     @override
     def close(self) -> None:
         """Disconnect from BLE transport."""
-        if self._ble_conn is not None:
-            with contextlib.suppress(BleakError, OSError, TransportError):
-                self._run_coro(self.async_close())
-        # Wake up any reader threads currently blocked in read_bytes.
-        self._data_ready.set()
+        try:
+            if self._ble_conn is not None:
+                with contextlib.suppress(
+                    BleakError,
+                    OSError,
+                    TransportError,
+                    RuntimeError,
+                    concurrent.futures.CancelledError,
+                ):
+                    self._run_coro(self.async_close())
+        finally:
+            self._ble_conn = None
+            with self._lock:
+                self._notifying = False
+                # Wake up any reader threads currently blocked in read_bytes.
+                self._data_ready.set()
 
     @override
     def is_connected(self) -> bool:
         """Verify GATT connection status."""
-        if self._ble_conn is None:
+        conn = self._ble_conn
+        if conn is None:
             return False
-        return self._ble_conn.is_connected
+        return conn.is_connected
 
     @override
     def write_bytes(self, query: bytes) -> None:
@@ -245,7 +365,7 @@ class TransportBLE(TransportBase):
             raise TransportError("BLE is not connected.")
         with self._lock:
             self._buffer.clear()
-        self._data_ready.clear()
+            self._data_ready.clear()
         self._run_coro(self._write(query))
 
     @override
@@ -261,6 +381,31 @@ class TransportBLE(TransportBase):
         deadline = monotonic() + self.config["timeout"]
 
         while True:
+            # Always inspect the buffer before checking the deadline so a
+            # complete frame arriving near timeout is never discarded.
+            with self._lock:
+                consumed_len: int | None = None
+                if lenterm > 0:
+                    idx = self._buffer.find(expected_seq)
+                    if idx != -1:
+                        consumed_len = idx + lenterm
+                if (
+                    consumed_len is None
+                    and size is not MISSING
+                    and isinstance(size, int)
+                    and not isinstance(size, bool)
+                    and size >= 0
+                    and len(self._buffer) >= size
+                ):
+                    consumed_len = size
+
+                if consumed_len is not None:
+                    ret_bytes = bytes(self._buffer[:consumed_len])
+                    del self._buffer[:consumed_len]
+                    return ret_bytes
+
+                self._data_ready.clear()
+
             if not self.is_connected():
                 raise TransportError("BLE connection lost while reading.")
 
@@ -268,29 +413,7 @@ class TransportBLE(TransportBase):
             if remaining <= 0:
                 raise TimeoutError("read timed out.")
 
-            with self._lock:
-                snapshot = bytes(self._buffer)
-
-            consumed_len: int | None = None
-
-            # Check for the terminal sequence anywhere in the buffer (not just
-            # at the end) so a prompt that arrives mid-chunk is caught promptly.
-            idx = snapshot.find(expected_seq)
-            if idx != -1:
-                consumed_len = idx + lenterm
-            elif (
-                size is not MISSING and isinstance(size, int) and len(snapshot) >= size
-            ):
-                consumed_len = size
-
-            if consumed_len is not None:
-                with self._lock:
-                    ret_bytes = bytes(self._buffer[:consumed_len])
-                    del self._buffer[:consumed_len]
-                return ret_bytes
-
             self._data_ready.wait(timeout=remaining)
-            self._data_ready.clear()
 
     def __enter__(self) -> Self:
         """Enter context manager block."""

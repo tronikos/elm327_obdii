@@ -55,9 +55,23 @@ class CustomPid:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CustomPid:
-        """Deserialize from a stored dict, ignoring unknown keys for forward-compat."""
+        """Deserialize from a stored dict, ignoring unknown keys for forward-compat.
+
+        Defensively copies mutable fields (``fmt`` and ``model_years``) so
+        mutations on the returned instance do not alias ``data``.
+        """
+        if not isinstance(data, dict):
+            raise TypeError(f"CustomPid data must be a dict, got {type(data).__name__}")
         known = set(cls.__dataclass_fields__)
-        return cls(**{k: v for k, v in data.items() if k in known})
+        filtered = {k: v for k, v in data.items() if k in known}
+        if isinstance(filtered.get("fmt"), dict):
+            fmt_copy = dict(filtered["fmt"])
+            if isinstance(fmt_copy.get("map"), dict):
+                fmt_copy["map"] = dict(fmt_copy["map"])
+            filtered["fmt"] = fmt_copy
+        if isinstance(filtered.get("model_years"), list):
+            filtered["model_years"] = list(filtered["model_years"])
+        return cls(**filtered)
 
 
 @dataclass
@@ -81,8 +95,18 @@ class ProfileConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProfileConfig:
-        """Deserialize from a stored dict."""
+        """Deserialize from a stored dict, handling missing or null lists safely."""
+        if not isinstance(data, dict):
+            raise TypeError(
+                f"ProfileConfig data must be a dict, got {type(data).__name__}"
+            )
+        raw_standard = data.get("standard_pids")
+        raw_custom = data.get("custom_pids")
         return cls(
-            standard_pids=list(data.get("standard_pids", [])),
-            custom_pids=[CustomPid.from_dict(p) for p in data.get("custom_pids", [])],
+            standard_pids=list(raw_standard) if raw_standard is not None else [],
+            custom_pids=(
+                [CustomPid.from_dict(p) for p in raw_custom]
+                if raw_custom is not None
+                else []
+            ),
         )

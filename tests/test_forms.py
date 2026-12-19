@@ -1,51 +1,90 @@
 """Tests for :mod:`elm327_obdii.forms`.
 
-Covers the config-flow form helpers including the structured ``fmt``
-editor and the shorthand string parser.
+Covers the config-flow form helpers including standard PID pickers,
+the structured ``fmt`` editor, and the shorthand string parser.
 """
 
 import pytest
 
-from elm327_obdii._core.schema import CustomPid
-from elm327_obdii.forms import (
+from elm327_obdii import (
+    CustomPid,
+    all_known_standard_pid_names,
     empty_form_defaults,
     fmt_to_string,
     form_input_to_fmt,
     form_input_to_fmt_from_hybrid,
     parse_formula_string,
     pid_to_form_defaults,
+    standard_pid_options,
     user_input_to_form_defaults,
+)
+from elm327_obdii._core.standard_pids import (
+    get_standard_command,
+    has_standard_resolver,
+    is_supported_pids_bitmap,
 )
 
 
+class TestStandardPidHelpers:
+    """Standard Mode 01 PID listing and multiselect formatting."""
+
+    def test_all_known_standard_pid_names_excludes_unresolved_and_bitmaps(self) -> None:
+        """Every returned name is sorted, non-bitmap, and backed by a resolver."""
+        names = all_known_standard_pid_names()
+        assert names == sorted(names)
+        assert "ENGINE_SPEED" in names
+        assert "FUEL_LEVEL" in names
+        assert "STATUS_DTC" not in names  # resolver=MISSING
+        assert "SUPPORTED_PIDS_A" not in names
+        for name in names:
+            assert not is_supported_pids_bitmap(name)
+            cmd = get_standard_command(name)
+            assert cmd is not None
+            assert has_standard_resolver(cmd)
+
+    def test_standard_pid_options_formats_hex_mode_and_pid(self) -> None:
+        """Labels show 2-digit uppercase hex mode and PID, sorted by name."""
+        opts = standard_pid_options(["FUEL_LEVEL", "ENGINE_SPEED", "NONEXISTENT"])
+        assert opts == [
+            {"value": "ENGINE_SPEED", "label": "ENGINE_SPEED (01 0C)"},
+            {"value": "FUEL_LEVEL", "label": "FUEL_LEVEL (01 2F)"},
+        ]
+
+
 class TestParseFormulaString:
-    """Shorthand string → fmt dict parser."""
+    """Shorthand string -> fmt dict parser."""
 
     @pytest.mark.parametrize(
         ("source", "expected"),
         [
             ("B(0)", {"bix": 0, "len": 8}),
-            ("B(4)", {"bix": 32, "len": 8}),
+            ("b(4)", {"bix": 32, "len": 8}),
             ("B(4)/2.55", {"bix": 32, "len": 8, "div": 2.55}),
             ("B(4)*1.8", {"bix": 32, "len": 8, "mul": 1.8}),
+            ("B(0)*1", {"bix": 0, "len": 8}),
+            ("B(0)/1", {"bix": 0, "len": 8}),
             ("S(3)", {"bix": 24, "len": 8, "sign": True}),
+            ("s(0, 1)", {"bix": 0, "len": 16, "sign": True}),
             ("B(4, 5)", {"bix": 32, "len": 16}),
-            ("S(0, 1)", {"bix": 0, "len": 16, "sign": True}),
             ("B(4, 5)/4", {"bix": 32, "len": 16, "div": 4.0}),
             ("BIT(2, 0)", {"bix": 16, "len": 1}),
-            ("BIT(2, 3)", {"bix": 19, "len": 1}),
+            ("bit(2, 3)", {"bix": 19, "len": 1}),
+            ("BIT(2, 3)*10", {"bix": 19, "len": 1, "mul": 10.0}),
         ],
         ids=[
             "single-byte",
-            "single-byte-offset",
+            "lowercase-offset",
             "divide",
             "multiply",
+            "identity-mul",
+            "identity-div",
             "signed",
+            "lowercase-signed-two-byte",
             "two-byte",
-            "signed-two-byte",
             "two-byte-divide",
             "bit",
-            "bit-offset",
+            "lowercase-bit-offset",
+            "bit-scaled",
         ],
     )
     def test_valid_patterns(self, source: str, expected: dict) -> None:
@@ -63,10 +102,13 @@ class TestParseFormulaString:
         assert parse_formula_string("(B(0)-40)*1.8+32") is None
 
     def test_invalid_range_or_zero_div_returns_none(self) -> None:
-        """Reversed byte range, zero division, or bit > 7 returns None."""
+        """Reversed range, >64 bits, zero division, bad float, or bit > 7 returns None."""
         assert parse_formula_string("B(5, 4)") is None
+        assert parse_formula_string("B(0, 8)") is None
         assert parse_formula_string("B(0)/0") is None
+        assert parse_formula_string("B(0)/1.2.3") is None
         assert parse_formula_string("BIT(2, 8)") is None
+        assert parse_formula_string("BIT(2, 0)/0") is None
 
     def test_whitespace_normalized(self) -> None:
         """Whitespace is stripped before matching."""
@@ -78,56 +120,99 @@ class TestParseFormulaString:
 
 
 class TestFormInputToFmt:
-    """Config-flow form input → fmt dict."""
+    """Config-flow form input -> fmt dict."""
 
     def test_minimal(self) -> None:
         """Minimal form input produces a minimal fmt."""
-        fmt = form_input_to_fmt({"bix": 0, "len": 8})
-        assert fmt == {"bix": 0, "len": 8}
+        assert form_input_to_fmt({"bix": 0, "len": 8}) == {"bix": 0, "len": 8}
 
-    def test_with_scaling(self) -> None:
-        """Scaling fields are included when non-default."""
-        fmt = form_input_to_fmt({"bix": 0, "len": 16, "mul": 1.8, "div": 4, "add": -40})
-        assert fmt == {"bix": 0, "len": 16, "mul": 1.8, "div": 4.0, "add": -40.0}
+    def test_blank_bix_and_len_use_defaults(self) -> None:
+        """Empty strings for bix/len default cleanly."""
+        assert form_input_to_fmt({"bix": "", "len": ""}) == {"bix": 0, "len": 8}
 
-    def test_default_scaling_omitted(self) -> None:
-        """Default mul=1, div=1, add=0 are omitted."""
-        fmt = form_input_to_fmt({"bix": 0, "len": 8, "mul": 1, "div": 1, "add": 0})
-        assert fmt == {"bix": 0, "len": 8}
+    def test_float_whole_numbers_accepted(self) -> None:
+        """Whole-number floats from HA NumberSelector are accepted."""
+        assert form_input_to_fmt({"bix": 32.0, "len": "16.0"}) == {"bix": 32, "len": 16}
 
-    def test_sign_and_blsb(self) -> None:
-        """Sign and blsb are included when True."""
-        fmt = form_input_to_fmt({"bix": 0, "len": 16, "sign": True, "blsb": True})
-        assert fmt == {"bix": 0, "len": 16, "sign": True, "blsb": True}
+    def test_fractional_or_bool_bix_raises(self) -> None:
+        """Fractional floats and booleans raise ValueError."""
+        with pytest.raises(ValueError, match="bix"):
+            form_input_to_fmt({"bix": 32.5, "len": 8})
+        with pytest.raises(ValueError, match="bix"):
+            form_input_to_fmt({"bix": True, "len": 8})
+        with pytest.raises(ValueError, match="len"):
+            form_input_to_fmt({"bix": 0, "len": "abc"})
 
-    def test_min_max(self) -> None:
-        """min/max are included when provided."""
-        fmt = form_input_to_fmt({"bix": 0, "len": 8, "min": -200, "max": 200})
-        assert fmt == {"bix": 0, "len": 8, "min": -200.0, "max": 200.0}
-
-    def test_map_text_parsed(self) -> None:
-        """map_text is parsed to a map dict."""
+    def test_with_scaling_and_null_sentinels(self) -> None:
+        """Scaling and nullmin/nullmax fields are included when provided."""
         fmt = form_input_to_fmt(
             {
                 "bix": 0,
-                "len": 1,
-                "map_text": "0=Off\n1=On",
+                "len": 16,
+                "mul": 1.8,
+                "div": 4,
+                "add": -40,
+                "nullmin": -50,
+                "nullmax": 205,
             }
         )
+        assert fmt == {
+            "bix": 0,
+            "len": 16,
+            "mul": 1.8,
+            "div": 4.0,
+            "add": -40.0,
+            "nullmin": -50.0,
+            "nullmax": 205.0,
+        }
+
+    def test_default_scaling_omitted(self) -> None:
+        """Default mul=1, div=1, add=0 are omitted."""
+        assert form_input_to_fmt(
+            {"bix": 0, "len": 8, "mul": 1, "div": 1, "add": 0}
+        ) == {
+            "bix": 0,
+            "len": 8,
+        }
+
+    def test_sign_and_blsb(self) -> None:
+        """Sign and blsb are included when True."""
+        assert form_input_to_fmt({"bix": 0, "len": 16, "sign": True, "blsb": True}) == {
+            "bix": 0,
+            "len": 16,
+            "sign": True,
+            "blsb": True,
+        }
+
+    def test_min_max_and_invalid_bounds(self) -> None:
+        """min/max are included; min > max raises ValueError."""
+        assert form_input_to_fmt({"bix": 0, "len": 8, "min": -200, "max": 200}) == {
+            "bix": 0,
+            "len": 8,
+            "min": -200.0,
+            "max": 200.0,
+        }
+        with pytest.raises(ValueError, match="min"):
+            form_input_to_fmt({"bix": 0, "len": 8, "min": 100, "max": 50})
+
+    def test_map_text_parsed_and_malformed_rejected(self) -> None:
+        """Valid map_text parses; malformed lines raise ValueError."""
+        fmt = form_input_to_fmt({"bix": 0, "len": 1, "map_text": "0=Off\n1=On"})
         assert fmt["map"] == {"0": "Off", "1": "On"}
 
-    def test_invalid_bix_raises(self) -> None:
-        """Negative bix raises ValueError."""
+        with pytest.raises(ValueError, match="missing '='"):
+            form_input_to_fmt({"bix": 0, "len": 1, "map_text": "not_a_pair"})
+        with pytest.raises(ValueError, match="Invalid map key"):
+            form_input_to_fmt({"bix": 0, "len": 1, "map_text": "--5=Bad"})
+        with pytest.raises(ValueError, match="Invalid map key"):
+            form_input_to_fmt({"bix": 0, "len": 1, "map_text": "²=Unicode"})
+
+    def test_invalid_bix_len_div_raise(self) -> None:
+        """Negative bix, zero len, or zero div raises ValueError."""
         with pytest.raises(ValueError, match="bix"):
             form_input_to_fmt({"bix": -1, "len": 8})
-
-    def test_invalid_len_raises(self) -> None:
-        """Zero len raises ValueError."""
         with pytest.raises(ValueError, match="len"):
             form_input_to_fmt({"bix": 0, "len": 0})
-
-    def test_zero_div_raises(self) -> None:
-        """Zero div raises ValueError."""
         with pytest.raises(ValueError, match="div"):
             form_input_to_fmt({"bix": 0, "len": 8, "div": 0})
 
@@ -136,50 +221,67 @@ class TestFormDefaults:
     """Form default helpers."""
 
     def test_empty_form_defaults(self) -> None:
-        """empty_form_defaults returns all expected keys."""
+        """empty_form_defaults returns all expected keys including nullmin/nullmax."""
         defaults = empty_form_defaults()
-        assert "bix" in defaults
-        assert "len" in defaults
-        assert "mul" in defaults
-        assert "div" in defaults
         assert defaults["bix"] == 0
         assert defaults["len"] == 8
+        assert defaults["mul"] == 1
+        assert defaults["div"] == 1
+        assert defaults["nullmin"] is None
+        assert defaults["nullmax"] is None
 
     def test_pid_to_form_defaults(self) -> None:
-        """pid_to_form_defaults extracts fmt fields from a CustomPid."""
+        """pid_to_form_defaults extracts fmt fields including nullmin/nullmax and map."""
         pid = CustomPid(
             id="test",
             name="Test",
             mode="22",
             query="028C",
-            fmt={"bix": 32, "len": 16, "div": 4, "sign": True},
+            fmt={
+                "bix": 32,
+                "len": 16,
+                "mul": None,
+                "div": 4,
+                "sign": True,
+                "nullmin": -50,
+                "nullmax": 205,
+                "map": {"1": "On", "0": "Off", "bad": "Fallback"},
+            },
             min_value=-40.0,
             max_value=215.0,
         )
         defaults = pid_to_form_defaults(pid)
         assert defaults["bix"] == 32
         assert defaults["len"] == 16
+        assert defaults["mul"] == 1
         assert defaults["div"] == 4
         assert defaults["sign"] is True
+        assert defaults["nullmin"] == -50
+        assert defaults["nullmax"] == 205
+        assert defaults["map_text"] == "0=Off\n1=On\nbad=Fallback"
         assert defaults["min_value"] == -40.0
         assert defaults["max_value"] == 215.0
 
-    def test_user_input_to_form_defaults(self) -> None:
-        """user_input_to_form_defaults normalizes input types."""
+    def test_user_input_to_form_defaults_handles_floats_and_garbage(self) -> None:
+        """user_input_to_form_defaults normalizes types without crashing on bad input."""
         defaults = user_input_to_form_defaults(
             {
-                "bix": "32",
-                "len": "16",
+                "bix": "32.0",
+                "len": "not-a-number",
                 "mul": "1.8",
+                "nullmin": "-50",
+                "expected_bytes": "bad",
             }
         )
         assert defaults["bix"] == 32
-        assert defaults["len"] == 16
+        assert defaults["len"] == 8  # fallback default on unparsable string
         assert defaults["mul"] == 1.8
+        assert defaults["nullmin"] == -50.0
+        assert defaults["expected_bytes"] == 0
 
 
 class TestFmtToString:
-    """fmt → formula string rendering for display."""
+    """fmt -> formula string rendering for display."""
 
     @pytest.mark.parametrize(
         ("fmt", "expected"),
@@ -188,6 +290,7 @@ class TestFmtToString:
             ({"bix": 32, "len": 8}, "B(4)"),
             ({"bix": 32, "len": 8, "div": 2.55}, "B(4)/2.55"),
             ({"bix": 0, "len": 8, "mul": 1.8}, "B(0)*1.8"),
+            ({"bix": 0, "len": 8, "mul": None, "div": None, "add": None}, "B(0)"),
             ({"bix": 24, "len": 8, "sign": True}, "S(3)"),
             ({"bix": 0, "len": 16}, "B(0, 1)"),
             ({"bix": 0, "len": 16, "div": 4}, "B(0, 1)/4"),
@@ -198,6 +301,7 @@ class TestFmtToString:
             "offset-byte",
             "divide",
             "multiply",
+            "none-scaling",
             "signed",
             "two-byte",
             "two-byte-divide",
@@ -211,14 +315,25 @@ class TestFmtToString:
     @pytest.mark.parametrize(
         "fmt",
         [
-            {"bix": 3, "len": 5},  # sub-byte
-            {"bix": 11, "len": 13},  # cross-byte non-aligned
-            {"bix": 0, "len": 8, "map": {"0": "Off"}},  # enum
-            {"bix": 0, "len": 16, "blsb": True},  # byte-swap
-            {"bix": 0, "len": 8, "mul": 1.8, "add": -40},  # complex scaling
-            {"bix": 0, "len": 8, "nullmin": 10},  # null sentinel
+            {"bix": 3, "len": 5},
+            {"bix": 11, "len": 13},
+            {"bix": 0, "len": 8, "map": {"0": "Off"}},
+            {"bix": 0, "len": 16, "blsb": True},
+            {"bix": 0, "len": 8, "mul": 1.8, "add": -40},
+            {"bix": 0, "len": 8, "mul": -2},
+            {"bix": 0, "len": 8, "div": -4},
+            {"bix": 0, "len": 8, "nullmin": 10},
         ],
-        ids=["sub-byte", "cross-byte", "enum", "blsb", "complex-scaling", "nullmin"],
+        ids=[
+            "sub-byte",
+            "cross-byte",
+            "enum",
+            "blsb",
+            "complex-scaling",
+            "negative-mul",
+            "negative-div",
+            "nullmin",
+        ],
     )
     def test_not_expressible(self, fmt: dict) -> None:
         """Non-string-expressible fmts return empty string."""
@@ -235,77 +350,102 @@ class TestFormInputToFmtFromHybrid:
     def test_string_takes_priority(self) -> None:
         """When formula string parses, it's used (structured ignored)."""
         fmt = form_input_to_fmt_from_hybrid(
-            {
-                "formula": "B(4)/2.55",
-                "bix": 0,
-                "len": 8,
-            }
+            {"formula": "B(4)/2.55", "bix": 0, "len": 8}
         )
         assert fmt == {"bix": 32, "len": 8, "div": 2.55}
 
     def test_structured_fallback(self) -> None:
         """When formula string is empty, structured fields are used."""
         fmt = form_input_to_fmt_from_hybrid(
-            {
-                "formula": "",
-                "bix": 32,
-                "len": 16,
-                "div": 4,
-            }
+            {"formula": "", "bix": 32, "len": 16, "div": 4}
         )
         assert fmt == {"bix": 32, "len": 16, "div": 4.0}
 
     def test_unparseable_string_returns_none(self) -> None:
         """When formula string is non-empty and invalid, None is returned."""
-        fmt = form_input_to_fmt_from_hybrid(
-            {
-                "formula": "B(0) + B(1)",
-                "bix": 0,
-                "len": 8,
-            }
+        assert (
+            form_input_to_fmt_from_hybrid(
+                {"formula": "B(0) + B(1)", "bix": 0, "len": 8}
+            )
+            is None
         )
-        assert fmt is None
 
-    def test_existing_fmt_structured_edits_preserved(self) -> None:
-        """When formula matches existing_fmt, structured field edits win."""
-        existing = {"bix": 32, "len": 8, "div": 2.55}
+    def test_existing_fmt_structured_edits_and_null_sentinels_preserved(self) -> None:
+        """Unchanged formula defers to structured edits and preserves nullmin/nullmax."""
+        existing = {
+            "bix": 32,
+            "len": 8,
+            "div": 2.55,
+            "nullmin": -50,
+            "nullmax": 205,
+        }
+        # nullmin/nullmax omitted from user_input (as in current HA UI) -> preserved!
         fmt = form_input_to_fmt_from_hybrid(
-            {
-                "formula": "B(4)/2.55",
-                "bix": 16,
-                "len": 8,
-                "div": 4,
-            },
+            {"formula": "", "bix": 16, "len": 8, "div": 4},
             existing_fmt=existing,
         )
-        assert fmt == {"bix": 16, "len": 8, "div": 4.0}
+        assert fmt == {
+            "bix": 16,
+            "len": 8,
+            "div": 4.0,
+            "nullmin": -50,
+            "nullmax": 205,
+        }
 
-    def test_string_with_min_max_merged(self) -> None:
-        """min/max from structured fields merge into parsed fmt."""
+    def test_existing_fmt_negative_mul_round_trip(self) -> None:
+        """A PID with negative mul renders empty formula and stays editable."""
+        existing = {"bix": 0, "len": 8, "mul": -2}
+        assert fmt_to_string(existing) == ""
+        fmt = form_input_to_fmt_from_hybrid(
+            {"formula": "", "bix": 0, "len": 8, "mul": -2, "add": 10},
+            existing_fmt=existing,
+        )
+        assert fmt == {"bix": 0, "len": 8, "mul": -2.0, "add": 10.0}
+
+    def test_string_with_extras_merged(self) -> None:
+        """add, blsb, min, max, nullmin, nullmax, map_text merge into parsed fmt."""
         fmt = form_input_to_fmt_from_hybrid(
             {
                 "formula": "B(4)/2.55",
+                "add": -40,
+                "blsb": True,
                 "min": 0,
                 "max": 100,
+                "nullmin": -10,
+                "nullmax": 110,
+                "map_text": "0=Off\n1=On",
             }
         )
-        assert fmt is not None
-        assert fmt["min"] == 0.0
-        assert fmt["max"] == 100.0
+        assert fmt == {
+            "bix": 32,
+            "len": 8,
+            "div": 2.55,
+            "add": -40.0,
+            "blsb": True,
+            "min": 0.0,
+            "max": 100.0,
+            "nullmin": -10.0,
+            "nullmax": 110.0,
+            "map": {"0": "Off", "1": "On"},
+        }
 
-    def test_both_empty_returns_none(self) -> None:
-        """No string and no structured fields returns None."""
-        fmt = form_input_to_fmt_from_hybrid({"formula": ""})
-        # bix defaults to 0, len defaults to 8 — so this produces a fmt
-        assert fmt == {"bix": 0, "len": 8}
+    def test_string_with_invalid_map_or_min_gt_max_returns_none(self) -> None:
+        """Malformed map_text or min > max with shorthand formula returns None."""
+        assert (
+            form_input_to_fmt_from_hybrid({"formula": "B(0)", "map_text": "bad"})
+            is None
+        )
+        assert (
+            form_input_to_fmt_from_hybrid({"formula": "B(0)", "min": 50, "max": 10})
+            is None
+        )
+
+    def test_both_empty_returns_default_fmt(self) -> None:
+        """Empty formula and omitted structured fields default to bix=0, len=8."""
+        assert form_input_to_fmt_from_hybrid({"formula": ""}) == {"bix": 0, "len": 8}
 
     def test_invalid_structured_returns_none(self) -> None:
         """Invalid structured input returns None."""
-        fmt = form_input_to_fmt_from_hybrid(
-            {
-                "formula": "",
-                "bix": -1,
-                "len": 8,
-            }
+        assert (
+            form_input_to_fmt_from_hybrid({"formula": "", "bix": -1, "len": 8}) is None
         )
-        assert fmt is None

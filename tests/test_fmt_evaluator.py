@@ -1,12 +1,9 @@
 """Tests for :mod:`elm327_obdii._core.fmt_evaluator`.
 
 Covers the structured ``fmt`` dict evaluator: bit extraction (Motorola
-numbering), linear scaling, signed interpretation, byte-swap (blsb),
-clamping, null sentinels, and enumerations.
-
-Test fixtures are drawn from OBDb's real test cases (e.g. the e-Golf
-HV battery voltage at ``div: 4`` yielding 332.25V, and the SAE J1979
-``CCM_SUP`` signal at ``bix: 13``).
+numbering), Intel little-endian extraction (blsb), linear scaling,
+signed interpretation, clamping, null sentinels, enumerations, and
+strict validation.
 """
 
 import pytest
@@ -41,6 +38,13 @@ class TestValidateFmt:
         with pytest.raises(FmtValidationError, match="non-negative"):
             validate_fmt({"bix": -1, "len": 8})
 
+    def test_bool_bix_or_len_rejected(self) -> None:
+        """Boolean bix or len is rejected."""
+        with pytest.raises(FmtValidationError, match="bix"):
+            validate_fmt({"bix": True, "len": 8})
+        with pytest.raises(FmtValidationError, match="len"):
+            validate_fmt({"bix": 0, "len": True})
+
     def test_zero_len(self) -> None:
         """Zero len raises."""
         with pytest.raises(FmtValidationError, match="positive"):
@@ -56,6 +60,47 @@ class TestValidateFmt:
         with pytest.raises(FmtValidationError, match="zero"):
             validate_fmt({"bix": 0, "len": 8, "div": 0})
 
+    def test_none_optional_scaling_allowed(self) -> None:
+        """Explicit None for optional numeric fields is valid."""
+        validate_fmt(
+            {
+                "bix": 0,
+                "len": 8,
+                "mul": None,
+                "div": None,
+                "add": None,
+                "min": None,
+                "max": None,
+            }
+        )
+
+    @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_numeric_fields_rejected(self, bad_val: float) -> None:
+        """NaN and infinity are rejected in numeric fields."""
+        with pytest.raises(FmtValidationError, match="finite"):
+            validate_fmt({"bix": 0, "len": 8, "mul": bad_val})
+        with pytest.raises(FmtValidationError, match="finite"):
+            validate_fmt({"bix": 0, "len": 8, "add": bad_val})
+
+    def test_non_numeric_or_bool_scaling_rejected(self) -> None:
+        """Strings or booleans in scaling fields are rejected."""
+        with pytest.raises(FmtValidationError, match="number"):
+            validate_fmt({"bix": 0, "len": 8, "mul": True})
+        with pytest.raises(FmtValidationError, match="number"):
+            validate_fmt({"bix": 0, "len": 8, "add": "5"})
+
+    def test_min_greater_than_max_rejected(self) -> None:
+        """Min > max raises FmtValidationError."""
+        with pytest.raises(FmtValidationError, match="min"):
+            validate_fmt({"bix": 0, "len": 8, "min": 100, "max": 50})
+
+    def test_non_bool_sign_or_blsb_rejected(self) -> None:
+        """Non-bool sign/blsb raises."""
+        with pytest.raises(FmtValidationError, match="sign"):
+            validate_fmt({"bix": 0, "len": 8, "sign": 1})
+        with pytest.raises(FmtValidationError, match="blsb"):
+            validate_fmt({"bix": 0, "len": 8, "blsb": "true"})
+
     def test_not_a_dict(self) -> None:
         """Non-dict raises."""
         with pytest.raises(FmtValidationError, match="dict"):
@@ -65,6 +110,17 @@ class TestValidateFmt:
         """Non-dict map raises."""
         with pytest.raises(FmtValidationError, match="map"):
             validate_fmt({"bix": 0, "len": 8, "map": "not a dict"})
+
+    @pytest.mark.parametrize("bad_key", ["--5", "-0", "01", "²", "abc", "", 5])
+    def test_map_invalid_keys_rejected(self, bad_key: object) -> None:
+        """Non-canonical integer strings and raw int keys are rejected."""
+        with pytest.raises(FmtValidationError, match="canonical integer"):
+            validate_fmt({"bix": 0, "len": 8, "map": {bad_key: "Bad"}})
+
+    def test_map_non_string_value_rejected(self) -> None:
+        """Non-string map values raise."""
+        with pytest.raises(FmtValidationError, match="string"):
+            validate_fmt({"bix": 0, "len": 8, "map": {"0": 123}})
 
     def test_valid_full_fmt(self) -> None:
         """A fully-populated fmt is valid."""
@@ -79,7 +135,7 @@ class TestValidateFmt:
                 "blsb": True,
                 "min": -200,
                 "max": 200,
-                "map": {"0": "Off", "1": "On"},
+                "map": {"-1": "Unknown", "0": "Off", "1": "On"},
             }
         )
 
@@ -90,32 +146,28 @@ class TestEvaluateFmtBasic:
     @pytest.mark.parametrize(
         ("payload", "fmt", "expected"),
         [
-            # Single byte, no scaling
             ([0x41], {"bix": 0, "len": 8}, 0x41),
-            # Single byte, divide
             ([0xFF], {"bix": 0, "len": 8, "div": 2.55}, 100.0),
-            # 16-bit big-endian, divide (e-Golf voltage)
             ([0x05, 0x31], {"bix": 0, "len": 16, "div": 4}, 332.25),
-            # 16-bit with clamping
             ([0x05, 0x31], {"bix": 0, "len": 16, "div": 4, "max": 100}, 100.0),
-            # 32-bit
+            ([0x00], {"bix": 0, "len": 8, "min": 10}, 10.0),
             ([0x00, 0x01, 0x00, 0x00], {"bix": 0, "len": 32}, 65536.0),
-            # Multiply
             ([0x0A], {"bix": 0, "len": 8, "mul": 1.8}, 18.0),
-            # Add offset
             ([0x0A], {"bix": 0, "len": 8, "add": -40}, -30.0),
-            # Combined mul/add: 100*1.8 + (-40) = 140
             ([0x64], {"bix": 0, "len": 8, "mul": 1.8, "add": -40}, 140.0),
+            ([0x41], {"bix": 0, "len": 8, "mul": None, "div": None, "add": None}, 65.0),
         ],
         ids=[
             "single-byte",
             "scaled-soc",
             "egolf-voltage",
-            "clamped",
+            "clamped-max",
+            "clamped-min",
             "32bit",
             "multiply",
             "add-offset",
             "combined",
+            "explicit-none-scaling",
         ],
     )
     def test_evaluate(self, payload: list[int], fmt: dict, expected: float) -> None:
@@ -136,29 +188,21 @@ class TestEvaluateFmtBitOffset:
 
     def test_ccm_sup_signal(self) -> None:
         """SAE J1979 CCM_SUP at bix=13, len=1 (from OBDb test case)."""
-        # Clean payload [0x00, 0x04], bix=13 → byte 1, Motorola bit 5
-        # Motorola bit 5 of 0x04 = (0x04 >> (7-5)) & 1 = (0x04 >> 2) & 1 = 1
         result = evaluate_fmt([0x00, 0x04], {"bix": 13, "len": 1})
         assert result == 1.0
 
     def test_mil_signal(self) -> None:
         """SAE J1979 MIL at bix=0, len=1 (MSB of byte 0)."""
-        # 0x80 = 0b10000000, Motorola bit 0 (MSB) = 1
         assert evaluate_fmt([0x80], {"bix": 0, "len": 1}) == 1.0
-        # 0x00 = MIL off
         assert evaluate_fmt([0x00], {"bix": 0, "len": 1}) == 0.0
 
     def test_sub_byte_field(self) -> None:
         """A 5-bit field at bix=3 (bits 3-7 of byte 0)."""
-        # 0xF8 = 0b11111000, bix=3, len=5, shift=8-3-5=0, raw = 0xF8 & 0x1F = 24
         result = evaluate_fmt([0xF8], {"bix": 3, "len": 5})
         assert result == 24.0
 
     def test_cross_byte_field(self) -> None:
         """A 13-bit field at bix=11 (spans bytes 1-2)."""
-        # bix=11, len=13 → start_byte=1, end_byte=2
-        # target_bytes=[0x07, 0xFF], chunk=0x07FF=2047
-        # local_offset=11%8=3, shift=16-3-13=0, raw=2047&0x1FFF=2047
         result = evaluate_fmt([0x00, 0x07, 0xFF], {"bix": 11, "len": 13})
         assert result == 2047.0
 
@@ -168,60 +212,50 @@ class TestEvaluateFmtSigned:
 
     def test_signed_byte_negative(self) -> None:
         """0xFF as signed byte = -1."""
-        result = evaluate_fmt([0xFF], {"bix": 0, "len": 8, "sign": True})
-        assert result == -1.0
+        assert evaluate_fmt([0xFF], {"bix": 0, "len": 8, "sign": True}) == -1.0
 
     def test_signed_byte_positive(self) -> None:
         """0x7F as signed byte = 127."""
-        result = evaluate_fmt([0x7F], {"bix": 0, "len": 8, "sign": True})
-        assert result == 127.0
+        assert evaluate_fmt([0x7F], {"bix": 0, "len": 8, "sign": True}) == 127.0
 
     def test_signed_16bit_negative(self) -> None:
         """0xFFFF as signed 16-bit = -1."""
-        result = evaluate_fmt([0xFF, 0xFF], {"bix": 0, "len": 16, "sign": True})
-        assert result == -1.0
+        assert evaluate_fmt([0xFF, 0xFF], {"bix": 0, "len": 16, "sign": True}) == -1.0
 
     def test_signed_with_offset(self) -> None:
         """Signed value with additive offset (e-Golf current: div=4, add=-511)."""
-        # raw=0x07EB=2027, signed (len=16, MSB not set) = 2027
-        # 2027/4 + (-511) = 506.75 - 511 = -4.25
         result = evaluate_fmt(
             [0x07, 0xEB],
-            {
-                "bix": 0,
-                "len": 16,
-                "div": 4,
-                "add": -511,
-                "sign": True,
-            },
+            {"bix": 0, "len": 16, "div": 4, "add": -511, "sign": True},
         )
         assert pytest.approx(result) == -4.25
 
 
 class TestEvaluateFmtBlsb:
-    """Byte-swap (Intel byte order) via blsb flag."""
+    """Intel (little-endian) byte/bit extraction via blsb flag."""
 
     def test_blsb_swaps_bytes(self) -> None:
-        """blsb=true reverses bytes before extraction."""
-        # Without blsb: [0x12, 0x34] → 0x1234 = 4660
-        result = evaluate_fmt([0x12, 0x34], {"bix": 0, "len": 16})
-        assert result == 4660.0
-        # With blsb: bytes reversed → [0x34, 0x12] → 0x3412 = 13330
-        result = evaluate_fmt([0x12, 0x34], {"bix": 0, "len": 16, "blsb": True})
-        assert result == 13330.0
+        """blsb=true extracts 16-bit little-endian integer."""
+        assert evaluate_fmt([0x12, 0x34], {"bix": 0, "len": 16}) == 4660.0
+        assert (
+            evaluate_fmt([0x12, 0x34], {"bix": 0, "len": 16, "blsb": True}) == 13330.0
+        )
 
     def test_blsb_4byte(self) -> None:
         """Blsb on a 32-bit field reverses all 4 bytes."""
-        # [0x01, 0x02, 0x03, 0x04] → reversed [0x04, 0x03, 0x02, 0x01] = 0x04030201
         result = evaluate_fmt(
             [0x01, 0x02, 0x03, 0x04],
-            {
-                "bix": 0,
-                "len": 32,
-                "blsb": True,
-            },
+            {"bix": 0, "len": 32, "blsb": True},
         )
         assert result == 0x04030201
+
+    def test_blsb_non_byte_aligned_12bit(self) -> None:
+        """Non-byte-aligned blsb uses Intel bit numbering without leaking bits."""
+        # Little-endian bytes [0x34, 0x12] => le_chunk = 0x1234.
+        # bix=0, len=12 => low 12 bits = 0x234 (564)
+        assert evaluate_fmt([0x34, 0x12], {"bix": 0, "len": 12, "blsb": True}) == 0x234
+        # bix=4, len=12 => (0x1234 >> 4) & 0xFFF = 0x123 (291)
+        assert evaluate_fmt([0x34, 0x12], {"bix": 4, "len": 12, "blsb": True}) == 0x123
 
 
 class TestEvaluateFmtEnumeration:
@@ -229,14 +263,9 @@ class TestEvaluateFmtEnumeration:
 
     def test_map_returns_string(self) -> None:
         """A fmt with map returns the mapped string."""
-        # 0x80 = Motorola bit 0 set → raw=1 → "On"
         result = evaluate_fmt(
             [0x80],
-            {
-                "bix": 0,
-                "len": 1,
-                "map": {"0": "Off", "1": "On"},
-            },
+            {"bix": 0, "len": 1, "map": {"0": "Off", "1": "On"}},
         )
         assert result == "On"
 
@@ -244,11 +273,7 @@ class TestEvaluateFmtEnumeration:
         """A raw value not in the map returns None."""
         result = evaluate_fmt(
             [0x80],
-            {
-                "bix": 0,
-                "len": 1,
-                "map": {"0": "Off"},
-            },
+            {"bix": 0, "len": 1, "map": {"0": "Off"}},
         )
         assert result is None
 
@@ -256,13 +281,7 @@ class TestEvaluateFmtEnumeration:
         """When map is present, mul/div/add are ignored."""
         result = evaluate_fmt(
             [0x80],
-            {
-                "bix": 0,
-                "len": 1,
-                "map": {"1": "On"},
-                "mul": 100,
-                "div": 2,
-            },
+            {"bix": 0, "len": 1, "map": {"1": "On"}, "mul": 100, "div": 2},
         )
         assert result == "On"
 
@@ -271,41 +290,16 @@ class TestEvaluateFmtNullSentinels:
     """nullmin/nullmax sentinel support."""
 
     def test_nullmin_excludes(self) -> None:
-        """Raw < nullmin returns None."""
-        result = evaluate_fmt(
-            [0x05],
-            {
-                "bix": 0,
-                "len": 8,
-                "nullmin": 10,
-            },
-        )
-        assert result is None
+        """Value <= nullmin returns None."""
+        assert evaluate_fmt([0x05], {"bix": 0, "len": 8, "nullmin": 10}) is None
 
     def test_nullmax_excludes(self) -> None:
-        """Raw > nullmax returns None."""
-        result = evaluate_fmt(
-            [0xFF],
-            {
-                "bix": 0,
-                "len": 8,
-                "nullmax": 200,
-            },
-        )
-        assert result is None
+        """Value >= nullmax returns None."""
+        assert evaluate_fmt([0xFF], {"bix": 0, "len": 8, "nullmax": 200}) is None
 
     def test_nullmin_boundary_inclusive(self) -> None:
-        """Scaled value == nullmin is excluded as a sentinel (returns None)."""
-        result = evaluate_fmt(
-            [0x0A],
-            {
-                "bix": 0,
-                "len": 8,
-                "nullmin": 10,
-            },
-        )
-        assert result is None
-        # Just above nullmin is kept
+        """Scaled value == nullmin is excluded; just above is kept."""
+        assert evaluate_fmt([0x0A], {"bix": 0, "len": 8, "nullmin": 10}) is None
         assert evaluate_fmt([0x0B], {"bix": 0, "len": 8, "nullmin": 10}) == 11.0
 
     def test_nullmin_scaled_with_offset(self) -> None:
@@ -329,19 +323,29 @@ class TestEvaluateFmtEdgeCases:
 
     def test_out_of_bounds(self) -> None:
         """Bit field beyond payload returns None."""
-        result = evaluate_fmt([0x01], {"bix": 8, "len": 8})
-        assert result is None
+        assert evaluate_fmt([0x01], {"bix": 8, "len": 8}) is None
 
     def test_empty_payload(self) -> None:
         """Empty payload returns None."""
-        result = evaluate_fmt([], {"bix": 0, "len": 8})
-        assert result is None
+        assert evaluate_fmt([], {"bix": 0, "len": 8}) is None
+
+    def test_missing_required_fields_raises(self) -> None:
+        """Missing bix/len raises FmtValidationError."""
+        with pytest.raises(FmtValidationError):
+            evaluate_fmt([0x01], {"bix": 0})
+
+    def test_negative_bix_returns_none(self) -> None:
+        """Direct call with negative bix returns None instead of ValueError."""
+        assert evaluate_fmt([0x10, 0x20], {"bix": -8, "len": 8}) is None
+
+    def test_invalid_len_or_non_finite_scaling_returns_none(self) -> None:
+        """Direct call with bad len or NaN scaling returns None."""
+        assert evaluate_fmt([0x01], {"bix": 0, "len": 0}) is None
+        assert evaluate_fmt([0x01], {"bix": 0, "len": 8, "mul": float("nan")}) is None
 
     def test_zero_division_returns_none(self) -> None:
-        """Zero div in fmt (shouldn't happen after validation) returns None."""
-        # Bypass validation by calling evaluate_fmt directly
-        result = evaluate_fmt([0x01], {"bix": 0, "len": 8, "div": 0})
-        assert result is None
+        """Zero div in fmt returns None."""
+        assert evaluate_fmt([0x01], {"bix": 0, "len": 8, "div": 0}) is None
 
 
 class TestMakeFmtEvaluator:
@@ -360,11 +364,18 @@ class TestMakeFmtEvaluator:
     def test_closure_evaluates(self) -> None:
         """The closure evaluates payloads."""
         evaluator = make_fmt_evaluator({"bix": 0, "len": 16, "div": 4})
-        result = evaluator([0x05, 0x31])
-        assert pytest.approx(result) == 332.25
+        assert pytest.approx(evaluator([0x05, 0x31])) == 332.25
+
+    def test_defensive_copy_isolates_external_mutation(self) -> None:
+        """Mutating the input dict after creation does not affect the closure."""
+        fmt = {"bix": 0, "len": 8, "div": 2, "map": {"1": "On"}}
+        evaluator = make_fmt_evaluator(fmt)
+        fmt["div"] = 0
+        fmt["bix"] = -8
+        fmt["map"]["1"] = "Mutated"
+        assert evaluator([0x01]) == "On"
 
     def test_closure_returns_none_on_error(self) -> None:
         """The closure returns None on runtime errors."""
         evaluator = make_fmt_evaluator({"bix": 0, "len": 8})
-        result = evaluator([])
-        assert result is None
+        assert evaluator([]) is None

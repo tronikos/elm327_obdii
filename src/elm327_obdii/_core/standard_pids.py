@@ -4,9 +4,15 @@
 at import time so a typo fails loudly instead of silently at runtime.
 """
 
+import logging
 from typing import Any, Final
 
 from obdii import Command, Connection, commands
+from obdii.errors import ResponseBaseError
+from obdii.parsers.formula import MultiFormula
+from obdii.parsers.pids import EnumeratedPIDS
+
+_LOGGER = logging.getLogger(__name__)
 
 RECOMMENDED_DEFAULTS: Final[list[str]] = [
     "FUEL_LEVEL",
@@ -37,6 +43,20 @@ _BITMAP_COMMAND_NAMES: Final[list[str]] = [
     "SUPPORTED_PIDS_G",
 ]
 
+_TEMP_UNITS: Final[frozenset[str]] = frozenset({"°c", "°f", "c", "f", "k"})
+_VOLT_UNITS: Final[frozenset[str]] = frozenset({"v", "mv"})
+_PRESSURE_UNITS: Final[frozenset[str]] = frozenset({"kpa", "pa", "bar", "psi", "hpa"})
+_SPEED_UNITS: Final[frozenset[str]] = frozenset({"km/h", "mph", "m/s"})
+_DURATION_UNITS: Final[frozenset[str]] = frozenset({"s", "min", "h", "ms"})
+_DISTANCE_UNITS: Final[frozenset[str]] = frozenset({"km", "mi", "m"})
+_VOLUME_UNITS: Final[frozenset[str]] = frozenset({"l", "ml", "gal"})
+
+# Numeric monotonic counters whose names contain "DTC" or otherwise don't
+# match ODOMETER/DISTANCE/RUN_TIME.
+_MONOTONIC_PID_NAMES: Final[frozenset[str]] = frozenset(
+    {"CLEARED_DTC_WARM_UPS", "CLEARED_DTC_SINCE"}
+)
+
 
 def is_supported_pids_bitmap(name: str) -> bool:
     """True if ``name`` is one of the SUPPORTED_PIDS_A..G bitmap commands.
@@ -45,6 +65,27 @@ def is_supported_pids_bitmap(name: str) -> bool:
     filtered out of every list that feeds into the UI or the query plan.
     """
     return name.startswith("SUPPORTED_PIDS")
+
+
+def has_standard_resolver(command: Command[Any]) -> bool:
+    """True if ``command`` has a py-obdii resolver that decodes values.
+
+    Over 70 Mode 01 commands in py-obdii have ``resolver=MISSING`` and
+    always return ``None`` at runtime; filtering them out keeps pickers
+    and supported-PID scans limited to commands that can actually produce
+    sensor values.
+    """
+    return bool(getattr(command, "resolver", None))
+
+
+def _is_multi_value_command(command: Command[Any]) -> bool:
+    """True if ``command`` uses ``MultiFormula`` (returns a list of values)."""
+    return isinstance(getattr(command, "resolver", None), MultiFormula)
+
+
+def _is_enumerated_command(command: Command[Any]) -> bool:
+    """True if ``command`` uses ``EnumeratedPIDS`` (returns enum tuples)."""
+    return isinstance(getattr(command, "resolver", None), EnumeratedPIDS)
 
 
 def get_standard_command(name: str) -> Command[Any] | None:
@@ -70,25 +111,25 @@ def propose_icon(command: Command[Any]) -> str | None:
     name = (command.name or "").upper()
     units = _first_unit(command)
 
-    if "TEMP" in name or units in ("c", "f", "k"):
+    if "TEMP" in name or units in _TEMP_UNITS:
         return "mdi:thermometer"
-    if "VOLT" in name or units == "v":
+    if "VOLT" in name or units in _VOLT_UNITS:
         return "mdi:flash"
     if "RPM" in name or name == "ENGINE_SPEED":
         return "mdi:engine"
-    if "SPEED" in name:
+    if "SPEED" in name or units in _SPEED_UNITS:
         return "mdi:speedometer"
     if "FUEL" in name or "LEVEL" in name:
         return "mdi:gas-station"
     if "LOAD" in name:
         return "mdi:gauge"
-    if "PRESSURE" in name or units in ("kpa", "bar", "psi"):
+    if "PRESSURE" in name or units in _PRESSURE_UNITS:
         return "mdi:gauge"
-    if "TIME" in name or units == "s":
+    if "TIME" in name or units in _DURATION_UNITS:
         return "mdi:timer"
-    if "DISTANCE" in name or units == "km":
+    if "DISTANCE" in name or "ODOMETER" in name or units in _DISTANCE_UNITS:
         return "mdi:map-marker-distance"
-    if "ANGLE" in name or units == "degree":
+    if "ANGLE" in name or "TIMING" in name or units == "degree" or "°" in units:
         return "mdi:angle-acute"
     return None
 
@@ -99,27 +140,39 @@ def propose_device_class(command: Command[Any]) -> str | None:
     Returns the string name (e.g. "temperature") so this module has no
     HA dependency. The sensor platform maps the string to the
     SensorDeviceClass enum.
+
+    Never emits a ``device_class`` for ``MultiFormula`` (formatted as
+    comma-separated strings), ``EnumeratedPIDS``, or unitless commands
+    (whose ``units`` is empty), ensuring every emitted
+    ``(device_class, unit)`` pair is valid in Home Assistant.
     """
+    if (
+        _is_multi_value_command(command)
+        or _is_enumerated_command(command)
+        or not has_standard_resolver(command)
+    ):
+        return None
+
     name = (command.name or "").upper()
     units = _first_unit(command)
+    if not units:
+        return None
 
-    if "TEMP" in name or units == "c":
+    if units in _TEMP_UNITS:
         return "temperature"
-    if "VOLT" in name or units == "v":
+    if units in _VOLT_UNITS:
         return "voltage"
-    if "PRESSURE" in name or units in ("kpa", "bar"):
+    if units in _PRESSURE_UNITS:
         return "pressure"
-    if ("SPEED" in name and units != "rpm") or units in ("km/h", "mph"):
+    if units in _SPEED_UNITS:
         return "speed"
-    if "FUEL" in name and "LEVEL" in name:
+    if units == "%" and "BATTERY" in name:
         return "battery"
-    if "LEVEL" in name and units == "%":
-        return "battery"
-    if units == "l":
+    if units in _VOLUME_UNITS:
         return "volume"
-    if units == "s":
+    if units in _DURATION_UNITS:
         return "duration"
-    if "DISTANCE" in name or units == "km":
+    if units in _DISTANCE_UNITS:
         return "distance"
     return None
 
@@ -127,21 +180,35 @@ def propose_device_class(command: Command[Any]) -> str | None:
 def propose_state_class(command: Command[Any]) -> str | None:
     """Heuristic StateClass suggestion - 'measurement' or 'total_increasing'.
 
-    Odometer, runtime, and absolute-distance counters are monotonic
-    (total_increasing). Non-numeric commands (DTCs, status, ID) return
-    None so the recorder doesn't try to store a state class. Everything
-    else is instantaneous (measurement).
+    Odometer, runtime, and monotonic counter PIDs return
+    ``"total_increasing"``. Non-numeric commands (enumerations,
+    multi-value commands formatted as strings, unresolved commands,
+    DTC bitmasks, status/ID/type/standards PIDs) return ``None`` so
+    Home Assistant never receives a numeric state class for a string
+    sensor. Everything else is instantaneous (``"measurement"``).
     """
+    if (
+        _is_multi_value_command(command)
+        or _is_enumerated_command(command)
+        or not has_standard_resolver(command)
+    ):
+        return None
+
     name = (command.name or "").upper()
     if (
-        "DTC" in name
+        name in ("STATUS_DTC", "FREEZE_DTC")
         or "STATUS" in name
         or "_ID" in name
         or "TYPE" in name
         or "STANDARDS" in name
     ):
         return None
-    if "ODOMETER" in name or "DISTANCE" in name or "RUN_TIME" in name:
+    if (
+        "ODOMETER" in name
+        or "DISTANCE" in name
+        or "RUN_TIME" in name
+        or name in _MONOTONIC_PID_NAMES
+    ):
         return "total_increasing"
     return "measurement"
 
@@ -150,8 +217,12 @@ def get_list_of_units(command: Command[Any]) -> list[str]:
     """Return the unit options for a command's native_unit_of_measurement.
 
     obdii Command.units can be a string, a list of strings (for PIDs
-    that return multiple values), or None. This normalizes to a list.
+    that return multiple values), or None. This normalizes to a list,
+    returning ``[]`` for ``MultiFormula`` commands whose formatted value
+    is a comma-separated string rather than a single numeric quantity.
     """
+    if _is_multi_value_command(command):
+        return []
     if not command.units:
         return []
     if isinstance(command.units, str):
@@ -165,11 +236,12 @@ def scan_supported_pids(connection: Connection) -> list[str]:
     ``connection`` is an obdii.Connection. The caller is responsible
     for opening and closing it.
 
-    Returns a list of canonical command names (e.g. ["ENGINE_SPEED",
-    "VEHICLE_SPEED", ...]) sorted by PID number. If the scan fails at
-    any point - adapter returns no data, the ECU is offline, the user
-    turned the car off mid-scan - returns an empty list, and the
-    caller falls back to RECOMMENDED_DEFAULTS (with a UI warning).
+    Returns a sorted list of canonical command names (e.g.
+    ``["ENGINE_SPEED", "VEHICLE_SPEED", ...]``) that have a py-obdii
+    resolver. Stops cleanly on ``NO DATA`` / ``UNABLE TO CONNECT``
+    (:class:`obdii.errors.ResponseBaseError`) or empty responses,
+    returning whatever PIDs were discovered before the stop (empty list
+    if the first block failed).
     """
     supported: list[str] = []
 
@@ -179,7 +251,12 @@ def scan_supported_pids(connection: Connection) -> list[str]:
         except KeyError:
             break
 
-        resp = connection.query(cmd)
+        try:
+            resp = connection.query(cmd)
+        except ResponseBaseError as err:
+            _LOGGER.debug("Supported-PID query %s returned OBD error: %s", name, err)
+            break
+
         if resp is None or resp.value is None:
             break
 
@@ -192,9 +269,13 @@ def scan_supported_pids(connection: Connection) -> list[str]:
                 cmd_obj = commands[1][pid_int_supported]
             except KeyError:
                 continue
-            if cmd_obj and cmd_obj.name != "Unnamed":
-                if not is_supported_pids_bitmap(cmd_obj.name):
-                    supported.append(cmd_obj.name)
+            if (
+                cmd_obj
+                and cmd_obj.name != "Unnamed"
+                and not is_supported_pids_bitmap(cmd_obj.name)
+                and has_standard_resolver(cmd_obj)
+            ):
+                supported.append(cmd_obj.name)
 
         next_block = pid_int + 0x20
         if next_block not in supported_pid_ints:

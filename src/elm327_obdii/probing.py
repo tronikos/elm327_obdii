@@ -12,12 +12,14 @@ import asyncio
 import contextlib
 from dataclasses import dataclass
 import logging
+from typing import Any
 
 from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
-from obdii import Command, Connection, Mode
+from obdii import Command, Connection, Mode, Response
+from obdii.errors import ResponseBaseError
 
 from ._core.elm327_parsing import extract_voltage
 from ._core.standard_pids import scan_supported_pids
@@ -58,7 +60,7 @@ def probe_adapter(
     final_write = uuid_write
     final_read = uuid_read
     scanned: list[str] | None = None
-    resp: object = None
+    resp: Response[Any] | None = None
 
     try:
         transport = TransportBLE(
@@ -69,16 +71,26 @@ def probe_adapter(
             timeout=timeout,
         )
         conn = Connection(transport)
-        resp = conn.query(Command(Mode.AT, "RV"))
+        # Capture dynamically discovered UUIDs immediately after connecting,
+        # so they are preserved even if AT RV subsequently times out.
         final_write = transport.config.get("uuid_write", final_write)
         final_read = transport.config.get("uuid_read", final_read)
 
+        resp = conn.query(Command(Mode.AT, "RV"))
+
         try:
             scanned = scan_supported_pids(conn)
-        except (BleakError, TimeoutError, OSError, KeyError, TransportError) as err:
+        except (
+            BleakError,
+            TimeoutError,
+            OSError,
+            KeyError,
+            TransportError,
+            ResponseBaseError,
+        ) as err:
             _LOGGER.debug("Supported-PID scan during setup failed: %s", err)
             scanned = None
-    except (BleakError, TimeoutError, OSError, TransportError) as e:
+    except (BleakError, TimeoutError, OSError, TransportError, ResponseBaseError) as e:
         _LOGGER.debug("Connection test failed: %s", e)
         return ConnectionTestResult(None, final_write, final_read, None)
     finally:
@@ -86,7 +98,10 @@ def probe_adapter(
             with contextlib.suppress(BleakError, OSError, TransportError):
                 conn.close()
 
-    success = resp is not None and extract_voltage(resp.raw) is not None
+    raw = getattr(resp, "raw", None)
+    success = (
+        isinstance(raw, (bytes, bytearray)) and extract_voltage(bytes(raw)) is not None
+    )
     return ConnectionTestResult(success, final_write, final_read, scanned)
 
 

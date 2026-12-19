@@ -13,8 +13,10 @@ from dataclasses import dataclass, field
 import logging
 from typing import Any, Protocol
 
+from obdii.errors import ResponseBaseError
+
 from .can_context import CanContext
-from .elm327_parsing import _extract_labeled_frames, extract_clean_payload
+from .elm327_parsing import extract_clean_payload
 from .schema import CustomPid
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,8 +63,17 @@ class StandardQueryItem:
         return self.command_name
 
     def execute(self, connection: Any) -> Any:
-        """Query the standard PID and return the resolver's typed value."""
-        resp = connection.query(self.command)
+        """Query the standard PID and return the resolver's typed value.
+
+        Per-PID OBD protocol errors (:class:`ResponseBaseError`, e.g.
+        ``NO DATA`` or ``BUFFER FULL``) return ``None``. Transport
+        errors propagate to the caller so the poller can reset the link.
+        """
+        try:
+            resp = connection.query(self.command)
+        except ResponseBaseError as err:
+            _LOGGER.debug("Standard query %s: OBD error %s", self.command_name, err)
+            return None
         if resp is None:
             _LOGGER.debug("Standard query %s: no response", self.command_name)
             return None
@@ -98,31 +109,38 @@ class CustomQueryItem:
         """Return the custom PID's unique id (stable across renames)."""
         return self.pid.id
 
-    def execute(self, connection: Any) -> float | str | None:
-        """Query the custom PID, build the clean payload, evaluate the fmt."""
-        resp = connection.query(self.command)
+    @property
+    def batch_key(self) -> tuple[str, str, int]:
+        """Cache key identifying the underlying wire request within a CAN context."""
+        return (
+            self.pid.mode.strip().upper(),
+            self.pid.query.strip().upper(),
+            self.pid.expected_bytes or 0,
+        )
+
+    def fetch_clean_payload(self, connection: Any) -> list[int]:
+        """Send the wire query and return the extracted clean payload bytes.
+
+        Returns ``[]`` on missing/empty responses, ``BUFFER FULL``,
+        wrong-ECU frames, UDS negative responses, or
+        :class:`ResponseBaseError`. Transport errors propagate to the
+        caller.
+        """
+        try:
+            resp = connection.query(self.command)
+        except ResponseBaseError as err:
+            _LOGGER.debug("Custom query %s: OBD error %s", self.pid.id, err)
+            return []
         if resp is None:
             _LOGGER.debug("Custom query %s: no response", self.pid.id)
-            return None
+            return []
         raw = getattr(resp, "raw", None)
         if not raw:
             _LOGGER.debug("Custom query %s: empty raw response", self.pid.id)
-            return None
-        if b"BUFFER FULL" in raw:
+            return []
+        if b"BUFFER FULL" in raw.upper():
             _LOGGER.debug("Custom query %s: BUFFER FULL", self.pid.id)
-            return None
-        if self.context.filter:
-            # Compare against the parsed frame headers, not the raw text:
-            # with spaces on, a 29-bit header is printed as "1E C6 AE 80".
-            headers = {hdr for hdr, _ in _extract_labeled_frames(raw)}
-            if self.context.filter.upper() not in headers:
-                _LOGGER.debug(
-                    "Custom query %s: response from wrong ECU (expected %s, got %s)",
-                    self.pid.id,
-                    self.context.filter,
-                    raw.decode(errors="ignore").strip(),
-                )
-                return None
+            return []
         clean = extract_clean_payload(
             raw,
             self.pid.mode,
@@ -135,9 +153,29 @@ class CustomQueryItem:
             raw.decode(errors="ignore"),
             [f"{b:02X}" for b in clean] if clean else None,
         )
+        return clean
+
+    def evaluate_clean(self, clean: list[int]) -> float | str | None:
+        """Evaluate this PID's ``fmt`` against an already-fetched clean payload."""
         if not clean:
             return None
         return self.evaluator(clean)
+
+    def execute(self, connection: Any) -> float | str | None:
+        """Query the custom PID, build the clean payload, evaluate the fmt."""
+        return self.evaluate_clean(self.fetch_clean_payload(connection))
+
+
+def _protocol_sort_key(extra_init: str | None) -> str:
+    """Extract normalized protocol command (if any) so same-protocol groups stay adjacent."""
+    if not extra_init:
+        return ""
+    proto = ""
+    for raw_cmd in extra_init.split(";"):
+        norm = "".join(raw_cmd.split()).upper()
+        if norm.startswith(("ATSP", "ATTP")):
+            proto = norm
+    return proto
 
 
 def build_query_plan(
@@ -152,8 +190,9 @@ def build_query_plan(
       3. Starting here matches the adapter's power-on state, so the
          poller can skip an unnecessary "transition to default" step
          at the top of each poll cycle.
-    Other groups are sorted by (header, filter, extra_init) for
-    deterministic ordering across runs.
+    Other groups are grouped by protocol command first, then sorted by
+    (header, filter, extra_init) for deterministic ordering with minimal
+    protocol switches across runs.
 
     Within each group, items preserve their input order - callers that
     care about intra-group ordering (e.g. "fast-changing PIDs first")
@@ -171,7 +210,12 @@ def build_query_plan(
         (ctx, groups[ctx])
         for ctx in sorted(
             groups,
-            key=lambda c: (c.header or "", c.filter or "", c.extra_init or ""),
+            key=lambda c: (
+                _protocol_sort_key(c.extra_init),
+                c.header or "",
+                c.filter or "",
+                c.extra_init or "",
+            ),
         )
     )
     return ordered
@@ -184,4 +228,4 @@ def _is_buffer_full(resp: Any) -> bool:
     "no data this cycle" rather than an error.
     """
     raw = getattr(resp, "raw", None)
-    return bool(raw and b"BUFFER FULL" in raw)
+    return bool(raw and b"BUFFER FULL" in raw.upper())

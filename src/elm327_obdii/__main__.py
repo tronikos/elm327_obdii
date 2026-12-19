@@ -25,8 +25,11 @@ import argparse
 import asyncio
 import json
 import logging
+import math
+import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 
 import aiohttp
@@ -78,10 +81,41 @@ DEFAULT_GRACE_SECONDS = 30
 DEFAULT_UUID_WRITE = "0000fff2-0000-1000-8000-00805f9b34fb"
 DEFAULT_UUID_READ = "0000fff1-0000-1000-8000-00805f9b34fb"
 
+# Common BLE OBD-II adapter name keywords (case-insensitive substring match).
+_KNOWN_ADAPTER_KEYWORDS = (
+    "OBD",
+    "ELM327",
+    "VEEPEAK",
+    "VGATE",
+    "VLINK",
+    "V-LINK",
+    "ICAR",
+    "KONNWEI",
+    "CARISTA",
+    "LELINK",
+    "VIECAR",
+    "TONWON",
+    "NEXAS",
+    "FIXD",
+)
+
 
 # ---------------------------------------------------------------------------
 # argparse
 # ---------------------------------------------------------------------------
+
+
+def _positive_float(raw: str) -> float:
+    """Argparse type requiring a strictly positive finite float."""
+    try:
+        value = float(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from err
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"interval must be a positive finite number, got {raw!r}"
+        )
+    return value
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -110,7 +144,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--reconfigure",
         action="store_true",
-        help="Re-run the setup wizard (delete old config, start fresh).",
+        help="Re-run the setup wizard (preserves existing config if aborted).",
     )
     parser.add_argument(
         "--no-profile",
@@ -119,7 +153,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=_positive_float,
         default=None,
         help="Override poll interval in seconds (default: from state machine).",
     )
@@ -173,26 +207,66 @@ def load_config(path: Path) -> dict[str, Any] | None:
 
 
 def save_config(path: Path, config: dict[str, Any]) -> None:
-    """Save config to a JSON file (creates parent dirs as needed)."""
+    """Atomically save config to a JSON file (creates parent dirs as needed)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, sort_keys=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2, sort_keys=True)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _validate_adapter_config(cfg: dict[str, Any]) -> tuple[str, str, str]:
+    """Extract required adapter keys ``(address, uuid_write, uuid_read)`` or raise."""
+    missing = [
+        key
+        for key in ("address", "uuid_write", "uuid_read")
+        if not isinstance(cfg.get(key), str) or not str(cfg[key]).strip()
+    ]
+    if missing:
+        raise ValueError(
+            f"Config is missing required adapter field(s): {', '.join(missing)}"
+        )
+    return (
+        str(cfg["address"]).strip(),
+        str(cfg["uuid_write"]).strip(),
+        str(cfg["uuid_read"]).strip(),
+    )
 
 
 def _poller_config_from_dict(cfg: dict[str, Any]) -> PollerConfig:
     """Reconstruct a PollerConfig from the saved config dict."""
     profile_dict = cfg.get("profile")
-    if profile_dict:
+    if profile_dict is not None:
+        if not isinstance(profile_dict, dict):
+            raise ValueError("Config 'profile' must be a JSON object")
         profile = ProfileConfig.from_dict(profile_dict)
     else:
         profile = ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS))
+
+    try:
+        voltage_on = float(cfg.get("voltage_on", DEFAULT_VOLTAGE_ON))
+        voltage_off = float(cfg.get("voltage_off", DEFAULT_VOLTAGE_OFF))
+        grace_seconds = int(cfg.get("grace_seconds", DEFAULT_GRACE_SECONDS))
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"Invalid numeric setting in config: {err}") from err
+
+    if not (math.isfinite(voltage_on) and math.isfinite(voltage_off)):
+        raise ValueError("voltage_on and voltage_off must be finite numbers")
+
     return PollerConfig(
         profile=profile,
         atrv_supported=bool(cfg.get("atrv_supported", True)),
         voltage_check_enabled=bool(cfg.get("voltage_check", True)),
-        voltage_on=float(cfg.get("voltage_on", DEFAULT_VOLTAGE_ON)),
-        voltage_off=float(cfg.get("voltage_off", DEFAULT_VOLTAGE_OFF)),
-        grace_seconds=int(cfg.get("grace_seconds", DEFAULT_GRACE_SECONDS)),
+        voltage_on=voltage_on,
+        voltage_off=voltage_off,
+        grace_seconds=grace_seconds,
     )
 
 
@@ -228,7 +302,7 @@ def _prompt_choice(prompt: str, max_val: int) -> int:
             raw = input(prompt).strip()
         except EOFError:
             print()
-            sys.exit(1)
+            raise KeyboardInterrupt from None
         if not raw:
             continue
         try:
@@ -241,11 +315,18 @@ def _prompt_choice(prompt: str, max_val: int) -> int:
         print(f"  Out of range (1..{max_val}).", file=sys.stderr)
 
 
-async def _scan_for_obd_devices(scan_timeout: float = 10.0) -> list[BLEDevice]:
-    """Scan for BLE devices whose name advertises OBD or ELM327."""
+async def _scan_for_obd_devices(
+    scan_timeout: float = 10.0,
+) -> list[tuple[BLEDevice, int | None]]:
+    """Scan for BLE devices, prioritizing known OBD-II/ELM327 adapter names.
+
+    Returns a list of ``(BLEDevice, rssi)`` pairs. If no device matches
+    a known adapter keyword, falls back to returning all discovered BLE
+    devices so adapters with custom names can still be chosen.
+    """
     print(f"Scanning for BLE devices ({scan_timeout}s)...")
     try:
-        devices = await BleakScanner.discover(timeout=scan_timeout)
+        discovered = await BleakScanner.discover(timeout=scan_timeout, return_adv=True)
     except Exception as err:  # noqa: BLE001
         # Bleak raises a variety of errors depending on the platform
         # (DBus connect failures on Linux, WinRT errors on Windows, etc).
@@ -257,32 +338,42 @@ async def _scan_for_obd_devices(scan_timeout: float = 10.0) -> list[BLEDevice]:
             file=sys.stderr,
         )
         return []
-    matches: list[BLEDevice] = []
-    for dev in devices:
+
+    all_devices: list[tuple[BLEDevice, int | None]] = (
+        [(dev, getattr(adv, "rssi", None)) for dev, adv in discovered.values()]
+        if isinstance(discovered, dict)
+        else [(dev, getattr(dev, "rssi", None)) for dev in discovered]
+    )
+
+    matches: list[tuple[BLEDevice, int | None]] = []
+    for dev, rssi in all_devices:
         name = (dev.name or "").upper()
-        if "OBD" in name or "ELM327" in name:
-            matches.append(dev)
-    if not matches:
-        print("No OBD/ELM327 devices found in scan.")
-        if devices:
-            print(
-                "All discovered devices (in case your adapter uses a different name):"
-            )
-            for dev in devices:
-                print(f"  {dev.address}  {dev.name!r}")
+        if any(kw in name for kw in _KNOWN_ADAPTER_KEYWORDS):
+            matches.append((dev, rssi))
+
+    if matches:
+        matches.sort(key=lambda item: (item[0].name or "", item[0].address))
+        return matches
+
+    if not all_devices:
+        print("No BLE devices found in scan.")
         return []
-    matches.sort(key=lambda d: (d.name or "", d.address))
-    return matches
+
+    print(
+        "No known OBD/ELM327 adapter names matched; showing all discovered BLE devices:"
+    )
+    all_devices.sort(key=lambda item: (item[0].name or "", item[0].address))
+    return all_devices
 
 
-def _pick_device(devices: list[BLEDevice]) -> BLEDevice:
+def _pick_device(devices: list[tuple[BLEDevice, int | None]]) -> BLEDevice:
     """Print a numbered list and let the user pick one."""
-    print("\nDiscovered OBD/ELM327 adapters:")
-    for i, dev in enumerate(devices, start=1):
-        rssi = getattr(dev, "rssi", "?")
-        print(f"  {i}. {dev.name!r}  [{dev.address}]  RSSI={rssi}")
+    print("\nDiscovered BLE adapters:")
+    for i, (dev, rssi) in enumerate(devices, start=1):
+        rssi_str = f"{rssi} dBm" if rssi is not None else "?"
+        print(f"  {i}. {dev.name!r}  [{dev.address}]  RSSI={rssi_str}")
     n = _prompt_choice("Pick a device (number): ", len(devices))
-    return devices[n - 1]
+    return devices[n - 1][0]
 
 
 async def _pick_wican_profile() -> ProfileConfig:
@@ -316,30 +407,30 @@ async def _pick_obdb_profile() -> ProfileConfig:
     print("\nFetching OBDb vehicle list from GitHub...")
     async with aiohttp.ClientSession() as session:
         vehicles = await fetch_obdb_vehicles(session)
-    if not vehicles:
-        print("  OBDb catalog unavailable; using recommended defaults.")
-        return ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS))
+        if not vehicles:
+            print("  OBDb catalog unavailable; using recommended defaults.")
+            return ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS))
 
-    makes = sorted({make for make, _ in vehicles})
-    print(f"\nAvailable makes ({len(makes)}):")
-    for i, m in enumerate(makes, start=1):
-        print(f"  {i}. {m}")
-    n = _prompt_choice("Pick a make (number): ", len(makes))
-    make = makes[n - 1]
+        makes = sorted({make for make, _ in vehicles})
+        print(f"\nAvailable makes ({len(makes)}):")
+        for i, m in enumerate(makes, start=1):
+            print(f"  {i}. {m}")
+        n = _prompt_choice("Pick a make (number): ", len(makes))
+        make = makes[n - 1]
 
-    models = sorted({m for mk, m in vehicles if mk == make})
-    print(f"\n{make} models ({len(models)}):")
-    for i, m in enumerate(models, start=1):
-        print(f"  {i}. {m}")
-    n = _prompt_choice("Pick a model (number): ", len(models))
-    model = models[n - 1]
-    repo = vehicles[(make, model)]
+        models = sorted({m for mk, m in vehicles if mk == make})
+        print(f"\n{make} models ({len(models)}):")
+        for i, m in enumerate(models, start=1):
+            print(f"  {i}. {m}")
+        n = _prompt_choice("Pick a model (number): ", len(models))
+        model = models[n - 1]
+        repo = vehicles[(make, model)]
 
-    print(f"\nFetching OBDb signalset for {make} {model} ({repo})...")
-    async with aiohttp.ClientSession() as session:
+        print(f"\nFetching OBDb signalset for {make} {model} ({repo})...")
         repo_default = await fetch_obdb_repo_default_json(
             session, make, model, repo=repo
         )
+
     if repo_default is None:
         print("  OBDb signalset unavailable; using recommended defaults.")
         return ProfileConfig(standard_pids=list(RECOMMENDED_DEFAULTS))
@@ -387,13 +478,14 @@ async def _pick_profile() -> ProfileConfig:
 
 async def _probe_and_get_uuids(
     ble_device: BLEDevice,
-) -> tuple[str, str, bool]:
+) -> tuple[str, str, bool, bool]:
     """Probe the adapter to confirm connectivity and discover UUIDs.
 
-    Returns ``(uuid_write, uuid_read, atrv_supported)``.
+    Returns ``(uuid_write, uuid_read, atrv_supported, connected)``.
     The UUIDs come from :class:`TransportBLE`'s dynamic GATT discovery
-    (or the configured placeholders if they matched). ``atrv_supported``
-    is True only if AT RV returned a parseable voltage.
+    (or the configured placeholders if they matched). ``connected`` is
+    True when the adapter connected cleanly; ``atrv_supported`` is True
+    only if AT RV returned a parseable voltage.
     """
     loop = asyncio.get_running_loop()
     print(
@@ -408,7 +500,8 @@ async def _probe_and_get_uuids(
         DEFAULT_UUID_READ,
         10.0,
     )
-    if result.success is None:
+    connected = result.success is not None
+    if not connected:
         print("  Could not connect to adapter.", file=sys.stderr)
     elif result.success:
         print("  Connection OK (AT RV returned a parseable voltage).")
@@ -423,30 +516,36 @@ async def _probe_and_get_uuids(
         if len(result.scanned_supported) > 10:
             print(f"    ... and {len(result.scanned_supported) - 10} more")
     atrv_supported = result.success is True
-    return result.uuid_write, result.uuid_read, atrv_supported
+    return result.uuid_write, result.uuid_read, atrv_supported, connected
 
 
-async def run_setup_wizard(config_path: Path) -> dict[str, Any]:
-    """Run the first-time setup wizard and save config.
+async def run_setup_wizard(config_path: Path) -> dict[str, Any] | None:
+    """Run the first-time setup wizard and atomically save config.
 
-    Returns the saved config dict.
+    Returns the saved config dict, or ``None`` if setup failed (leaving
+    any pre-existing config file untouched).
     """
     print("\n=== elm327_obdii setup wizard ===")
     print(f"Config will be saved to: {config_path}")
 
     devices = await _scan_for_obd_devices()
     if not devices:
-        print("\nNo OBD/ELM327 devices found. Exiting.", file=sys.stderr)
-        sys.exit(1)
+        print("\nNo BLE devices found. Exiting.", file=sys.stderr)
+        return None
     device = _pick_device(devices)
     print(f"\nSelected: {device.name!r} [{device.address}]")
 
     profile = await _pick_profile()
 
-    uuid_write, uuid_read, atrv_supported = await _probe_and_get_uuids(device)
-    if not uuid_write or not uuid_read:
-        print("  Could not determine adapter UUIDs. Exiting.", file=sys.stderr)
-        sys.exit(1)
+    uuid_write, uuid_read, atrv_supported, connected = await _probe_and_get_uuids(
+        device
+    )
+    if not connected or not uuid_write or not uuid_read:
+        print(
+            "  Adapter probe failed — config was NOT saved. Exiting.",
+            file=sys.stderr,
+        )
+        return None
 
     poller_config = PollerConfig(
         profile=profile,
@@ -556,16 +655,21 @@ async def run_polling_loop(
     uuid_write: str,
     uuid_read: str,
     args: argparse.Namespace,
-) -> None:
-    """Connect to the adapter and poll in a loop (or once, or list PIDs)."""
+) -> int:
+    """Connect to the adapter and poll in a loop (or once, or list PIDs).
+
+    Returns ``0`` on clean completion and ``1`` if the adapter could not
+    be found or initial connection failed. Automatically reconnects if
+    the BLE link drops mid-loop.
+    """
     if args.list_pids:
         list_pids(poller_config)
-        return
+        return 0
 
     ble_device = await _find_device_by_address(address)
     if ble_device is None:
         print(f"Could not find BLE device at {address}.", file=sys.stderr)
-        return
+        return 1
 
     poller = Poller(poller_config)
     loop = asyncio.get_running_loop()
@@ -576,13 +680,31 @@ async def run_polling_loop(
     )
     if not connected:
         print("Failed to connect. Exiting.", file=sys.stderr)
-        return
+        return 1
     print("Connected. Starting poll loop.")
 
     poll_number = 0
     try:
         while True:
             poll_number += 1
+            if not poller.is_connected:
+                print("Connection lost; attempting to reconnect...")
+                fresh_device = await _find_device_by_address(address)
+                if fresh_device is not None:
+                    ble_device = fresh_device
+                reconnected = await asyncio.to_thread(
+                    poller.connect, ble_device, loop, uuid_write, uuid_read
+                )
+                if not reconnected:
+                    print("Reconnect failed; will retry on next cycle.")
+                    if args.once:
+                        return 1
+                    interval = _state_interval(poller.state, args.interval)
+                    print(f"(sleeping {interval:.1f}s until next retry)")
+                    await asyncio.sleep(interval)
+                    continue
+                print("Reconnected.")
+
             result = await asyncio.to_thread(poller.poll_once)
             print_poll_result(result, poll_number)
             if args.once:
@@ -598,6 +720,7 @@ async def run_polling_loop(
         print("\nDisconnecting...")
         await asyncio.to_thread(poller.disconnect)
         print("Disconnected.")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -611,14 +734,9 @@ def main(argv: list[str] | None = None) -> int:
     _setup_logging(args.debug)
 
     config_path: Path = args.config
-    if args.reconfigure and config_path.exists():
-        print(f"Deleting old config at {config_path}")
-        try:
-            config_path.unlink()
-        except OSError as err:
-            _LOGGER.warning("Could not delete config: %s", err)
-
-    config = load_config(config_path)
+    config: dict[str, Any] | None = None
+    if not args.reconfigure:
+        config = load_config(config_path)
 
     if config is None:
         if args.list_pids:
@@ -635,12 +753,21 @@ def main(argv: list[str] | None = None) -> int:
             )
             list_pids(default_cfg)
             return 0
-        config = asyncio.run(run_setup_wizard(config_path))
+        try:
+            config = asyncio.run(run_setup_wizard(config_path))
+        except KeyboardInterrupt:
+            print("\nSetup cancelled by user.")
+            return 0
         if config is None:
             print("Setup failed.", file=sys.stderr)
             return 1
 
-    poller_config = _poller_config_from_dict(config)
+    try:
+        poller_config = _poller_config_from_dict(config)
+    except (ValueError, TypeError) as err:
+        print(f"Invalid config at {config_path}: {err}", file=sys.stderr)
+        return 1
+
     if args.no_profile:
         # Override the saved profile with a standard-only fallback so
         # the user can test the adapter without a vehicle profile.
@@ -653,13 +780,23 @@ def main(argv: list[str] | None = None) -> int:
             grace_seconds=poller_config.grace_seconds,
         )
 
+    if args.list_pids:
+        list_pids(poller_config)
+        return 0
+
     try:
-        asyncio.run(
+        address, uuid_write, uuid_read = _validate_adapter_config(config)
+    except ValueError as err:
+        print(f"Invalid config at {config_path}: {err}", file=sys.stderr)
+        return 1
+
+    try:
+        return asyncio.run(
             run_polling_loop(
                 poller_config=poller_config,
-                address=config["address"],
-                uuid_write=config["uuid_write"],
-                uuid_read=config["uuid_read"],
+                address=address,
+                uuid_write=uuid_write,
+                uuid_read=uuid_read,
                 args=args,
             )
         )
