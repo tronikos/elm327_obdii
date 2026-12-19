@@ -14,7 +14,7 @@ import logging
 from typing import Any, Protocol
 
 from .can_context import CanContext
-from .elm327_parsing import extract_clean_payload
+from .elm327_parsing import _extract_labeled_frames, extract_clean_payload
 from .schema import CustomPid
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,8 +112,10 @@ class CustomQueryItem:
             _LOGGER.debug("Custom query %s: BUFFER FULL", self.pid.id)
             return None
         if self.context.filter:
-            expected = self.context.filter.upper().encode()
-            if expected not in raw.upper():
+            # Compare against the parsed frame headers, not the raw text:
+            # with spaces on, a 29-bit header is printed as "1E C6 AE 80".
+            headers = {hdr for hdr, _ in _extract_labeled_frames(raw)}
+            if self.context.filter.upper() not in headers:
                 _LOGGER.debug(
                     "Custom query %s: response from wrong ECU (expected %s, got %s)",
                     self.pid.id,
