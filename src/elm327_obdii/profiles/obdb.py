@@ -13,14 +13,14 @@ handles:
   - Year filtering via ``filter`` (repo) or ``modelYears`` (legacy matrix)
   - Receive address (``rax``) from the per-vehicle repo
   - Compact 29-bit CAN addresses with priority and tester overrides
-  - Flow control (``fcm1``), including physical Honda flow-control headers
+  - Flow control (``fcm1``), including explicit flow-control headers on 29-bit CAN
   - Enumeration signals (``fmt.map``) → string-valued sensors
 """
 
 import logging
 from typing import Any
 
-from .._core.elm327_parsing import as_float
+from .._core.elm327_parsing import as_float, is_hex
 from .._core.schema import CustomPid, ProfileConfig
 
 _LOGGER = logging.getLogger(__name__)
@@ -323,18 +323,9 @@ def _build_custom_pid(
     can_header, can_filter, is_29bit = _resolve_can_addressing(
         can_header, can_filter, repo_cmd
     )
-    init_extra = _build_init_extra(signal, repo_cmd)
-    if is_29bit:
-        # Context headers are sent before extra init. Reapply them after ATSP7,
-        # which changes the adapter's interpretation of ATSH.
-        commands = ["ATSP7", "ATCAF1", "ATCFC1", f"ATSH{can_header}"]
-        if can_filter:
-            commands.append(f"ATCRA{can_filter}")
-        if repo_cmd.get("fcm1"):
-            commands.extend([f"ATFCSH{can_header}", "ATFCSD300000", "ATFCSM1"])
-        else:
-            commands.append("ATFCSM0")
-        init_extra = ";".join(commands)
+    init_extra = _build_init_extra(
+        signal, repo_cmd, can_header=can_header, is_29bit=is_29bit
+    )
     unit = _translate_unit(raw_unit if isinstance(raw_unit, str) else None)
     device_class = _translate_device_class(
         signal, fmt, raw_unit if isinstance(raw_unit, str) else ""
@@ -518,33 +509,75 @@ def _translate_state_class(signal: dict[str, Any], fmt: dict[str, Any]) -> str |
 def _resolve_can_addressing(
     header: str | None, receive: str | None, command: dict[str, Any]
 ) -> tuple[str | None, str | None, bool]:
-    """Expand OBDb's compact 29-bit header using its priority and tester."""
+    """Expand OBDb's compact 29-bit CAN header and receive filter.
+
+    Per OBDb's signalset schema, 4-character hex headers denote 29-bit CAN
+    (unless ``proto`` specifies another protocol such as ``14230`` or
+    ``9141-2``), expanded as ``<pri><hdr><tst>`` (defaulting to priority
+    ``18`` and tester ``F1``). Receive addresses (``rax``) may be a 2-char
+    ECU address (expanded to ``<pri>DA<tst><rax>``), up to 6 low hex digits
+    under the command's priority, or a full 7-8 digit 29-bit CAN ID.
+    """
     protocol = command.get("proto")
-    compact = bool(
-        header and len(header) == 4 and header.upper().startswith(("DA", "DB"))
-    )
-    is_29bit = protocol == "15765-4-29bit" or (compact and protocol is None)
-    if not is_29bit or not header or len(header) != 4:
+    hdr = header.strip().upper() if isinstance(header, str) else None
+    if not hdr or not is_hex(hdr):
         return header, receive, False
-    priority = int(command.get("pri", "18"), 16) & 0x1F
-    tester = int(command.get("tst", "F1"), 16)
-    header = f"{priority:02X}{header.upper()}{tester:02X}"
-    if receive:
-        value = int(receive, 16)
-        if value <= 0xFF:
-            receive = f"{priority:02X}DA{tester:02X}{value:02X}"
-        elif len(receive) < 8:
-            receive = f"{(priority << 24) | value:08X}"
+
+    if protocol not in (None, "15765-4-29bit"):
+        return header, receive, False
+
+    is_compact_29bit = len(hdr) == 4
+    is_full_29bit = len(hdr) == 8
+    if not (is_compact_29bit or is_full_29bit):
+        return header, receive, False
+
+    pri_raw = command.get("pri")
+    tst_raw = command.get("tst")
+    priority = (
+        int(pri_raw.strip(), 16) & 0x1F
+        if isinstance(pri_raw, str) and pri_raw.strip()
+        else (int(hdr[:2], 16) & 0x1F if is_full_29bit else 0x18)
+    )
+    tester = (
+        int(tst_raw.strip(), 16) & 0xFF
+        if isinstance(tst_raw, str) and tst_raw.strip()
+        else (int(hdr[6:], 16) & 0xFF if is_full_29bit else 0xF1)
+    )
+    expanded_header = f"{priority:02X}{hdr}{tester:02X}" if is_compact_29bit else hdr
+
+    expanded_receive: str | None = receive
+    if isinstance(receive, str):
+        rax = receive.strip().upper()
+        if not rax:
+            expanded_receive = None
         else:
-            receive = receive.upper()
-    return header, receive, True
+            value = int(rax, 16)
+            if len(rax) <= 2:
+                expanded_receive = f"{priority:02X}DA{tester:02X}{value & 0xFF:02X}"
+            elif value > 0xFFFFFF or len(rax) >= 7:
+                expanded_receive = f"{value & 0x1FFFFFFF:08X}"
+            else:
+                expanded_receive = f"{(priority << 24) | (value & 0xFFFFFF):08X}"
+
+    return expanded_header, expanded_receive, True
 
 
-def _build_init_extra(signal: dict[str, Any], repo_cmd: dict[str, Any]) -> str | None:
-    """Build init_extra from repo-level fcm1 and other flags."""
+def _build_init_extra(
+    signal: dict[str, Any],
+    repo_cmd: dict[str, Any],
+    *,
+    can_header: str | None = None,
+    is_29bit: bool = False,
+) -> str | None:
+    """Build init_extra from protocol, repo-level fcm1, and other flags."""
     extras: list[str] = []
+    if is_29bit:
+        extras.append("ATSP7")
     if repo_cmd.get("fcm1"):
-        extras.append("ATFCSM1")
+        if is_29bit and can_header:
+            extras.extend([f"ATFCSH{can_header}", "ATFCSD300000", "ATFCSM1"])
+        else:
+            extras.append("ATFCSM1")
     # Could add more repo-level init here in the future.
     return ";".join(extras) if extras else None
 

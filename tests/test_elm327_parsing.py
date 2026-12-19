@@ -442,3 +442,63 @@ class TestExtractCleanPayload:
             0x66,
             0x77,
         ]
+
+    @staticmethod
+    def _long_29bit_frames() -> tuple[list[str], list[int]]:
+        """Build a 243-data-byte 29-bit ISO-TP reply spanning two sequence wraps."""
+        data = [0] * 243
+        data[50] = 81
+        message = [0x62, 0x20, 0x2A, *data]
+        frames = [[0x10, len(message), *message[:6]]]
+        for number, offset in enumerate(range(6, len(message), 7), 1):
+            frame = [0x20 | (number & 0x0F), *message[offset : offset + 7]]
+            frames.append(frame + [0x55] * (8 - len(frame)))
+        return [
+            "18 DA F1 01 " + " ".join(f"{b:02X}" for b in frame) for frame in frames
+        ], data
+
+    def test_long_29bit_multiframe_sequence_wraps(self) -> None:
+        """A complete 243-byte reply survives two ISO-TP sequence wraps."""
+        frames, data = self._long_29bit_frames()
+        raw = ("\r".join(frames) + "\r\r>").encode()
+        assert (
+            extract_clean_payload(raw, "22", query="202A", can_filter="18DAF101")
+            == data
+        )
+
+    @pytest.mark.parametrize(
+        "damage", ["missing", "duplicate", "reordered", "truncated"]
+    )
+    def test_damaged_long_multiframe_is_rejected(self, damage: str) -> None:
+        """Missing, duplicate, reordered, or truncated CFs return an empty payload."""
+        frames, _ = self._long_29bit_frames()
+        if damage == "missing":
+            del frames[3]
+        elif damage == "duplicate":
+            frames.insert(3, frames[2])
+        elif damage == "reordered":
+            frames[2], frames[3] = frames[3], frames[2]
+        else:
+            frames.pop()
+        raw = ("\r".join(frames) + "\r\r>").encode()
+        assert (
+            extract_clean_payload(raw, "22", query="202A", can_filter="18DAF101") == []
+        )
+
+    def test_damaged_transfer_reaching_length_recovers_on_restarted_ff(self) -> None:
+        """A bad CF reaching total_len still recovers if a fresh First Frame follows."""
+        raw = (
+            b"18 DA F1 01 10 0A 62 20 2A 11 22 33\r"
+            b"18 DA F1 01 22 44 55 66 77 AA AA AA\r"
+            b"18 DA F1 01 10 0A 62 20 2A 99 88 77\r"
+            b"18 DA F1 01 21 66 55 44 33 AA AA AA\r>"
+        )
+        assert extract_clean_payload(raw, "22", query="202A", can_filter="18DAF101") == [
+            0x99,
+            0x88,
+            0x77,
+            0x66,
+            0x55,
+            0x44,
+            0x33,
+        ]

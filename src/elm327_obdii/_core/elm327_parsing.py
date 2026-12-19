@@ -60,15 +60,6 @@ def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
                 continue
 
             parts = line.split()
-            # Some ELM327 adapters print a 29-bit ID as four separate bytes.
-            if (
-                len(parts) >= 5
-                and parts[0].upper() in ("18", "19")
-                and all(
-                    len(part) == 2 and _HEX_RE.fullmatch(part) for part in parts[:4]
-                )
-            ):
-                parts = ["".join(parts[:4]), *parts[4:]]
 
             # Fallback for AT S0 (spaces off) returning contiguous hex strings.
             # A single token longer than 3 chars is a contiguous hex frame -
@@ -315,7 +306,7 @@ def extract_clean_payload(
                     valid_sequence = False
                 next_sequence = (next_sequence + 1) & 0x0F
                 reassembled.extend(cf[1:])
-                if total_len > 0 and len(reassembled) >= total_len:
+                if valid_sequence and total_len > 0 and len(reassembled) >= total_len:
                     break
             elif (
                 len(cf) >= 3
