@@ -10,6 +10,7 @@ PID echoes at the positions a user sees in a terminal.
 import pytest
 
 from elm327_obdii._core.elm327_parsing import (
+    _extract_labeled_frames,
     as_float,
     extract_clean_payload,
     extract_dirty_array,
@@ -80,6 +81,31 @@ class TestExtractDirtyArray:
         """AT S0: an even-length line has an 8-char (29-bit) header."""
         raw = b"1EC6AE800462DD023A\r>"
         assert extract_dirty_array(raw) == [0x04, 0x62, 0xDD, 0x02, 0x3A]
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b"ATSH18DA01F1",
+            b"ATFCSD300000",
+            b"ATSH1DD01635",
+            b"22E003E004",
+            b"1EC6AE80",
+            b"1E C6 AE 80",
+        ],
+    )
+    def test_echo_or_header_only_line_is_not_a_29bit_frame(self, line: bytes) -> None:
+        """Echoed commands and header-only lines carry no frame data."""
+        assert extract_dirty_array(line + b"\r>") == []
+
+    def test_spaced_at_echo_is_not_joined(self) -> None:
+        """A spaced AT command echo does not become an 8-char header."""
+        frames = _extract_labeled_frames(b"AT SH 18 DA 01 F1\r>")
+        assert "ATSH18DA" not in [hdr for hdr, _ in frames]
+
+    def test_spaced_3byte_kline_header_is_not_joined(self) -> None:
+        """A 3-byte K-line/J1850 header does not swallow the first data byte."""
+        raw = b"48 6B 10 41 0C 1A F8 C2\r>"
+        assert extract_dirty_array(raw) == [0x6B, 0x10, 0x41, 0x0C, 0x1A, 0xF8, 0xC2]
 
     def test_empty_response(self) -> None:
         """Empty input returns an empty list."""

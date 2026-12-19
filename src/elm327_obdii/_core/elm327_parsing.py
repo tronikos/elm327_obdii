@@ -72,16 +72,19 @@ def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
             # manufacturer ranges such as "1EC6AE80"), so the line has even
             # length (8+2k). The length parity tells them apart without
             # assuming the "18" prefix of OBD-II functional addressing.
+            # A 29-bit ID is at most 0x1FFFFFFF, so its first digit is 0 or 1;
+            # this also keeps echoed commands ("22E003E004") out. Non-hex
+            # lines (echoed AT commands such as "ATSH18DA01F1") are not frames.
             #
             # Note: using >= 8 instead of > 8 so header-only frames (exactly
             # 8 chars, no payload) are still recognized as 29-bit and dropped
             # (no payload bytes to parse) rather than mis-parsed as 11-bit.
-            if len(parts) == 1 and len(line) > 3:
+            if len(parts) == 1 and len(line) > 3 and _HEX_RE.fullmatch(line):
                 token = parts[0]
                 _LOGGER.debug(
                     "Contiguous-hex fallback (AT S0) fired for frame: %r", token
                 )
-                if len(token) >= 8 and len(token) % 2 == 0:
+                if len(token) >= 8 and len(token) % 2 == 0 and token[0] in "01":
                     header_len = 8
                 else:
                     header_len = 3
@@ -103,9 +106,15 @@ def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
 
             # With AT S1 (spaces on) the ELM327 prints a 29-bit header as four
             # separate bytes ("18 DA F1 10 ..."), while an 11-bit header is a
-            # single 3-char token ("7E8 ..."). A 2-char first token therefore
-            # starts a 29-bit header: join its four bytes into one label.
-            if len(parts) > 4 and all(len(p) == 2 for p in parts[:4]):
+            # single 3-char token ("7E8 ..."). Join the four bytes into one
+            # label. The hex and top-byte (00-1F) checks leave out echoed AT
+            # commands and 3-byte K-line/J1850 headers ("48 6B 10 ..."). A
+            # header-only line collapses to one token and is dropped below.
+            if (
+                len(parts) >= 4
+                and all(len(p) == 2 and _HEX_RE.fullmatch(p) for p in parts[:4])
+                and parts[0][0] in "01"
+            ):
                 parts = ["".join(parts[:4]), *parts[4:]]
 
             if len(parts) > 1:
