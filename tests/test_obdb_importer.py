@@ -620,9 +620,9 @@ class TestObdb29BitAddressing:
 
     def test_29bit_without_fcm1(self) -> None:
         """A 29-bit command without fcm1 only sets ATSP7 in init_extra."""
-        pid = self._make_29bit_profile(receive="10", fcm1=False, proto=None).custom_pids[
-            0
-        ]
+        pid = self._make_29bit_profile(
+            receive="10", fcm1=False, proto=None
+        ).custom_pids[0]
         assert pid.can_header == "18DA01F1"
         assert pid.can_filter == "18DAF110"
         assert pid.init_extra == "ATSP7"
@@ -683,9 +683,7 @@ class TestObdb29BitAddressing:
             frame = [0x20 | (number & 0x0F), *message[offset : offset + 7]]
             frames.append(frame + [0x55] * (8 - len(frame)))
         raw = (
-            "\r".join(
-                "18 DA F1 01 " + " ".join(f"{b:02X}" for b in f) for f in frames
-            )
+            "\r".join("18 DA F1 01 " + " ".join(f"{b:02X}" for b in f) for f in frames)
             + "\r\r>"
         ).encode()
         pid = self._make_29bit_profile().custom_pids[0]

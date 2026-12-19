@@ -493,7 +493,9 @@ class TestExtractCleanPayload:
             b"18 DA F1 01 10 0A 62 20 2A 99 88 77\r"
             b"18 DA F1 01 21 66 55 44 33 AA AA AA\r>"
         )
-        assert extract_clean_payload(raw, "22", query="202A", can_filter="18DAF101") == [
+        assert extract_clean_payload(
+            raw, "22", query="202A", can_filter="18DAF101"
+        ) == [
             0x99,
             0x88,
             0x77,
