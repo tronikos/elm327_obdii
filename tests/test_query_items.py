@@ -309,6 +309,34 @@ class TestCustomQueryItemExecute:
         )
         assert item.execute(conn) == 127.0
 
+    def _smart_item(self) -> CustomQueryItem:
+        """12 V reading from a 29-bit BECM (header 1DD01635, reply 1EC6AE80)."""
+        pid = CustomPid(
+            id="t",
+            name="12V",
+            mode="22",
+            query="DD02",
+            fmt={"bix": 0, "len": 8, "div": 4},
+        )
+        return CustomQueryItem(
+            pid=pid,
+            command=MagicMock(),
+            evaluator=make_fmt_evaluator({"bix": 0, "len": 8, "div": 4}),
+            context=CanContext(header="1DD01635", filter="1EC6AE80"),
+        )
+
+    def test_filter_matches_spaced_29bit_header(self) -> None:
+        """An 8-char filter matches a header printed as 4 spaced bytes."""
+        conn = MagicMock()
+        conn.query.return_value = MagicMock(raw=b"1E C6 AE 80 04 62 DD 02 3A\r\r>")
+        assert self._smart_item().execute(conn) == 14.5
+
+    def test_filter_rejects_other_ecu_spaced_29bit(self) -> None:
+        """A reply from another ECU is still rejected."""
+        conn = MagicMock()
+        conn.query.return_value = MagicMock(raw=b"1E C6 AE 81 04 62 DD 02 3A\r\r>")
+        assert self._smart_item().execute(conn) is None
+
     def test_returns_none_on_uds_negative_response(self) -> None:
         """A UDS negative response (7F 22 31) returns None."""
         conn = MagicMock()

@@ -66,21 +66,25 @@ def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
             # we need to split off the CAN header (3 or 8 chars) and then
             # chunk the rest into byte pairs.
             #
-            # Header-length heuristic: 29-bit CAN (ISO 15765-4 / J1939)
-            # headers are 8 hex chars and start with "18" (e.g. "18DAF110").
-            # 11-bit CAN headers are 3 hex chars (e.g. "7E8"). Checking the
-            # "18" prefix is the standard way to distinguish them in
-            # spaces-off mode.
+            # Header-length heuristic: 11-bit CAN headers are 3 hex chars
+            # (e.g. "7E8"), so an 11-bit frame line has odd length (3+2k).
+            # 29-bit headers are 8 hex chars (e.g. "18DAF110", but also
+            # manufacturer ranges such as "1EC6AE80"), so the line has even
+            # length (8+2k). The length parity tells them apart without
+            # assuming the "18" prefix of OBD-II functional addressing.
+            # A 29-bit ID is at most 0x1FFFFFFF, so its first digit is 0 or 1;
+            # this also keeps echoed commands ("22E003E004") out. Non-hex
+            # lines (echoed AT commands such as "ATSH18DA01F1") are not frames.
             #
             # Note: using >= 8 instead of > 8 so header-only frames (exactly
             # 8 chars, no payload) are still recognized as 29-bit and dropped
             # (no payload bytes to parse) rather than mis-parsed as 11-bit.
-            if len(parts) == 1 and len(line) > 3:
+            if len(parts) == 1 and len(line) > 3 and _HEX_RE.fullmatch(line):
                 token = parts[0]
                 _LOGGER.debug(
                     "Contiguous-hex fallback (AT S0) fired for frame: %r", token
                 )
-                if len(token) >= 8 and token[:2].upper() == "18":
+                if len(token) >= 8 and len(token) % 2 == 0 and token[0] in "01":
                     header_len = 8
                 else:
                     header_len = 3
@@ -99,6 +103,19 @@ def _extract_labeled_frames(raw_response: bytes) -> list[tuple[str, list[int]]]:
                     parts = [token[:header_len]] + [
                         payload[i : i + 2] for i in range(0, len(payload), 2)
                     ]
+
+            # With AT S1 (spaces on) the ELM327 prints a 29-bit header as four
+            # separate bytes ("18 DA F1 10 ..."), while an 11-bit header is a
+            # single 3-char token ("7E8 ..."). Join the four bytes into one
+            # label. The hex and top-byte (00-1F) checks leave out echoed AT
+            # commands and 3-byte K-line/J1850 headers ("48 6B 10 ..."). A
+            # header-only line collapses to one token and is dropped below.
+            if (
+                len(parts) >= 4
+                and all(len(p) == 2 and _HEX_RE.fullmatch(p) for p in parts[:4])
+                and parts[0][0] in "01"
+            ):
+                parts = ["".join(parts[:4]), *parts[4:]]
 
             if len(parts) > 1:
                 # First word is the CAN header (e.g., '7E8'). Keep it as the

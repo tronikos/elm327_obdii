@@ -10,6 +10,7 @@ PID echoes at the positions a user sees in a terminal.
 import pytest
 
 from elm327_obdii._core.elm327_parsing import (
+    _extract_labeled_frames,
     as_float,
     extract_clean_payload,
     extract_dirty_array,
@@ -65,6 +66,46 @@ class TestExtractDirtyArray:
         raw = b"18DAF11005410C41C2\r>"
         result = extract_dirty_array(raw)
         assert result == [0x05, 0x41, 0x0C, 0x41, 0xC2]
+
+    def test_spaced_29bit_header_split_into_bytes(self) -> None:
+        """AT S1 prints a 29-bit header as 4 separate bytes; none are data."""
+        raw = b"18 DA F1 10 05 41 0C 41 C2\r>"
+        assert extract_dirty_array(raw) == [0x05, 0x41, 0x0C, 0x41, 0xC2]
+
+    def test_spaced_29bit_header_not_starting_with_18(self) -> None:
+        """29-bit headers outside the 18xxxxxx OBD range (e.g. smart #1 BECM)."""
+        raw = b"1E C6 AE 80 04 62 DD 02 3A\r\r>"
+        assert extract_dirty_array(raw) == [0x04, 0x62, 0xDD, 0x02, 0x3A]
+
+    def test_contiguous_hex_29bit_header_not_starting_with_18(self) -> None:
+        """AT S0: an even-length line has an 8-char (29-bit) header."""
+        raw = b"1EC6AE800462DD023A\r>"
+        assert extract_dirty_array(raw) == [0x04, 0x62, 0xDD, 0x02, 0x3A]
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b"ATSH18DA01F1",
+            b"ATFCSD300000",
+            b"ATSH1DD01635",
+            b"22E003E004",
+            b"1EC6AE80",
+            b"1E C6 AE 80",
+        ],
+    )
+    def test_echo_or_header_only_line_is_not_a_29bit_frame(self, line: bytes) -> None:
+        """Echoed commands and header-only lines carry no frame data."""
+        assert extract_dirty_array(line + b"\r>") == []
+
+    def test_spaced_at_echo_is_not_joined(self) -> None:
+        """A spaced AT command echo does not become an 8-char header."""
+        frames = _extract_labeled_frames(b"AT SH 18 DA 01 F1\r>")
+        assert "ATSH18DA" not in [hdr for hdr, _ in frames]
+
+    def test_spaced_3byte_kline_header_is_not_joined(self) -> None:
+        """A 3-byte K-line/J1850 header does not swallow the first data byte."""
+        raw = b"48 6B 10 41 0C 1A F8 C2\r>"
+        assert extract_dirty_array(raw) == [0x6B, 0x10, 0x41, 0x0C, 0x1A, 0xF8, 0xC2]
 
     def test_empty_response(self) -> None:
         """Empty input returns an empty list."""
@@ -238,6 +279,13 @@ class TestExtractCleanPayload:
         """Mode 22 with a longer PID payload."""
         raw = b"7ED 05 62 02 8C 1F A0\r>"
         assert extract_clean_payload(raw, "22") == [0x1F, 0xA0]
+
+    def test_mode22_spaced_29bit_with_filter(self) -> None:
+        """Spaced 29-bit header matches an 8-char can_filter."""
+        raw = b"1E C6 AE 80 04 62 DD 02 3A\r\r>"
+        assert extract_clean_payload(
+            raw, "22", query="DD02", can_filter="1EC6AE80"
+        ) == [0x3A]
 
     def test_empty_response(self) -> None:
         """Empty input returns empty list."""
