@@ -5,6 +5,7 @@ with the structured ``fmt`` dict. OBDb's ``fmt`` maps directly to our
 internal representation with no translation loss.
 """
 
+from types import SimpleNamespace
 from typing import Self
 from unittest.mock import MagicMock
 
@@ -17,6 +18,9 @@ from elm327_obdii import (
     import_obdb_profile,
     parse_obdb_repo_name,
 )
+from elm327_obdii._core.can_context import context_for_custom_pid
+from elm327_obdii._core.fmt_evaluator import make_fmt_evaluator
+from elm327_obdii._core.query_items import CustomQueryItem
 from elm327_obdii._core.schema import ProfileConfig
 from elm327_obdii.profiles.obdb import ObdbImporter
 
@@ -565,6 +569,131 @@ class TestRepoIntegration:
         assert importer.can_handle({"cars": []}) is False
         profile = importer.import_profile(repo_default)
         assert [p.id for p in profile.custom_pids] == ["SOC"]
+
+
+class TestObdb29BitAddressing:
+    """Compact 29-bit CAN addressing and flow-control init in OBDb imports."""
+
+    @staticmethod
+    def _make_29bit_profile(
+        *,
+        hdr: str = "DA01",
+        receive: str | None = "18DAF101",
+        fcm1: bool = True,
+        proto: str | None = "15765-4-29bit",
+        **options: object,
+    ) -> ProfileConfig:
+        cmd: dict[str, object] = {
+            "hdr": hdr,
+            "cmd": {"22": "202A"},
+            "signals": [
+                {
+                    "id": "TEST_29BIT_SOC",
+                    "name": "SOC",
+                    "fmt": {
+                        "bix": 400,
+                        "len": 8,
+                        "unit": "percent",
+                        "max": 100,
+                    },
+                }
+            ],
+        }
+        if receive is not None:
+            cmd["rax"] = receive
+        if fcm1:
+            cmd["fcm1"] = True
+        if proto is not None:
+            cmd["proto"] = proto
+        cmd.update(options)
+        return import_obdb_profile(
+            repo_default={"commands": [cmd]}, make="Honda", model="eNP2"
+        )
+
+    @pytest.mark.parametrize("receive", ["01", "DAF101", "18DAF101"])
+    def test_compact_29bit_addresses_and_fcm1(self, receive: str) -> None:
+        """Compact transmit and receive forms expand to full 8-char CAN IDs."""
+        pid = self._make_29bit_profile(receive=receive).custom_pids[0]
+        assert pid.can_header == "18DA01F1"
+        assert pid.can_filter == "18DAF101"
+        assert pid.init_extra == "ATSP7;ATFCSH18DA01F1;ATFCSD300000;ATFCSM1"
+
+    def test_29bit_without_fcm1(self) -> None:
+        """A 29-bit command without fcm1 only sets ATSP7 in init_extra."""
+        pid = self._make_29bit_profile(
+            receive="10", fcm1=False, proto=None
+        ).custom_pids[0]
+        assert pid.can_header == "18DA01F1"
+        assert pid.can_filter == "18DAF110"
+        assert pid.init_extra == "ATSP7"
+
+    def test_priority_and_tester_overrides(self) -> None:
+        """OBDb pri/tst overrides apply to both transmit and receive IDs."""
+        pid = self._make_29bit_profile(receive="01", pri="19", tst="F2").custom_pids[0]
+        assert pid.can_header == "19DA01F2"
+        assert pid.can_filter == "19DAF201"
+        assert pid.init_extra == "ATSP7;ATFCSH19DA01F2;ATFCSD300000;ATFCSM1"
+
+    def test_non_da_db_4char_header_without_proto(self) -> None:
+        """4-char CAN headers outside DA/DB (e.g. Polestar D016) expand as 29-bit."""
+        pid = self._make_29bit_profile(
+            hdr="D016",
+            receive="1EC6EE80",
+            proto=None,
+            pri="1D",
+            tst="37",
+        ).custom_pids[0]
+        assert pid.can_header == "1DD01637"
+        assert pid.can_filter == "1EC6EE80"
+        assert pid.init_extra == "ATSP7;ATFCSH1DD01637;ATFCSD300000;ATFCSM1"
+
+    def test_kline_4char_header_not_expanded(self) -> None:
+        """4-char K-line headers with proto=14230 are left untouched."""
+        pid = self._make_29bit_profile(
+            hdr="812A", receive=None, fcm1=False, proto="14230"
+        ).custom_pids[0]
+        assert pid.can_header == "812A"
+        assert pid.can_filter is None
+        assert pid.init_extra is None
+
+    def test_7char_rax_preserves_top_byte(self) -> None:
+        """A 7-char full 29-bit rax is zero-padded rather than ORed with pri."""
+        pid = self._make_29bit_profile(receive="8DAF101", pri="1D").custom_pids[0]
+        assert pid.can_header == "1DDA01F1"
+        assert pid.can_filter == "08DAF101"
+
+    def test_6char_low_value_rax_uses_priority(self) -> None:
+        """A 6-char rax like 000001 is treated as 24 low bits, not a 1-byte ECU ID."""
+        pid = self._make_29bit_profile(receive="000001").custom_pids[0]
+        assert pid.can_filter == "18000001"
+
+    def test_explicit_null_pri_and_tst_use_defaults(self) -> None:
+        """Explicit None values for pri/tst fall back to 18/F1 without failing."""
+        pid = self._make_29bit_profile(receive="01", pri=None, tst=None).custom_pids[0]
+        assert pid.can_header == "18DA01F1"
+        assert pid.can_filter == "18DAF101"
+
+    def test_29bit_profile_executes_against_long_split_header_reply(self) -> None:
+        """End-to-end execution of an imported 29-bit PID on a 243-byte reply."""
+        data = [0] * 243
+        data[50] = 81
+        message = [0x62, 0x20, 0x2A, *data]
+        frames = [[0x10, len(message), *message[:6]]]
+        for number, offset in enumerate(range(6, len(message), 7), 1):
+            frame = [0x20 | (number & 0x0F), *message[offset : offset + 7]]
+            frames.append(frame + [0x55] * (8 - len(frame)))
+        raw = (
+            "\r".join("18 DA F1 01 " + " ".join(f"{b:02X}" for b in f) for f in frames)
+            + "\r\r>"
+        ).encode()
+        pid = self._make_29bit_profile().custom_pids[0]
+        item = CustomQueryItem(
+            pid, None, make_fmt_evaluator(pid.fmt), context_for_custom_pid(pid)
+        )
+        assert (
+            item.execute(SimpleNamespace(query=lambda _: SimpleNamespace(raw=raw)))
+            == 81
+        )
 
 
 class TestObdbRepoCatalog:

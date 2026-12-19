@@ -8,6 +8,7 @@ Connection so no real BLE/serial hardware is needed.
 from unittest.mock import MagicMock, patch
 
 from bleak.exc import BleakError
+from obdii import Protocol
 
 from elm327_obdii._core.can_context import CanContext
 from elm327_obdii._core.schema import CustomPid, ProfileConfig
@@ -166,6 +167,96 @@ class TestApplyCanContext:
         # Should send 2 commands, not 4 (empty segments skipped)
         assert transport.write_bytes.call_count == 2
 
+    def test_29bit_context_sends_protocol_then_atcp_atsh_atcra_then_fc(self) -> None:
+        """29-bit contexts run ATSP before ATCP+6-char ATSH, ATCRA, and flow control."""
+        transport = MagicMock()
+        transport.read_bytes.return_value = b"OK\r>"
+        api = MagicMock()
+        ctx = CanContext(
+            header="18DA01F1",
+            filter="18DAF101",
+            extra_init="ATSP7;ATFCSH18DA01F1;ATFCSD300000;ATFCSM1",
+        )
+        _apply_can_context(transport, ctx, api)
+        calls = [call.args[0] for call in transport.write_bytes.call_args_list]
+        assert calls == [
+            b"ATSP7\r",
+            b"ATCP18\r",
+            b"ATSHDA01F1\r",
+            b"ATCRA18DAF101\r",
+            b"ATFCSH18DA01F1\r",
+            b"ATFCSD300000\r",
+            b"ATFCSM1\r",
+        ]
+
+    def test_same_protocol_29bit_switch_skips_atsp_and_clears_fc_and_filter(
+        self,
+    ) -> None:
+        """Switching between 29-bit ECUs avoids redundant ATSP7 and clears stale state."""
+        transport = MagicMock()
+        transport.read_bytes.return_value = b"OK\r>"
+        api = MagicMock()
+        prev = CanContext(
+            header="18DA01F1",
+            filter="18DAF101",
+            extra_init="ATSP7;ATFCSH18DA01F1;ATFCSD300000;ATFCSM1",
+        )
+        nxt = CanContext(header="14DA28F1", filter=None, extra_init="ATSP7")
+        _apply_can_context(transport, nxt, api, previous_context=prev)
+        calls = [call.args[0] for call in transport.write_bytes.call_args_list]
+        assert calls == [
+            b"ATCP14\r",
+            b"ATSHDA28F1\r",
+            b"ATCRA\r",
+            b"ATFCSM0\r",
+        ]
+
+    def test_29bit_to_11bit_switch_restores_11bit_protocol(self) -> None:
+        """Switching from an explicit ATSP7 context to an 11-bit header sends ATSP6."""
+        transport = MagicMock()
+        transport.read_bytes.return_value = b"OK\r>"
+        api = MagicMock()
+        prev = CanContext(header="18DA01F1", filter="18DAF101", extra_init="ATSP7")
+        nxt = CanContext(header="7E5", filter="7ED")
+        _apply_can_context(transport, nxt, api, previous_context=prev)
+        calls = [call.args[0] for call in transport.write_bytes.call_args_list]
+        assert calls == [
+            b"ATSP6\r",
+            b"ATSH7E5\r",
+            b"ATCRA7ED\r",
+        ]
+
+    def test_250k_29bit_protocol_not_overridden_by_atsp7(self) -> None:
+        """If the adapter already locked onto protocol 9 (250k 29-bit), keep it."""
+        transport = MagicMock()
+        transport.read_bytes.return_value = b"OK\r>"
+        api = MagicMock()
+        api.protocol = Protocol.ISO_15765_4_CAN_D
+        ctx = CanContext(header="18DA01F1", filter="18DAF101", extra_init="ATSP7")
+        _apply_can_context(transport, ctx, api)
+        calls = [call.args[0] for call in transport.write_bytes.call_args_list]
+        assert calls == [
+            b"ATCP18\r",
+            b"ATSHDA01F1\r",
+            b"ATCRA18DAF101\r",
+        ]
+
+    def test_default_context_resets_custom_flow_control(self) -> None:
+        """Returning to default context after ATFCSM1 resets flow control to ATFCSM0."""
+        transport = MagicMock()
+        transport.read_bytes.return_value = b"OK\r>"
+        api = MagicMock()
+        prev = CanContext(
+            header="18DA01F1",
+            filter="18DAF101",
+            extra_init="ATSP7;ATFCSH18DA01F1;ATFCSD300000;ATFCSM1",
+        )
+        with patch("elm327_obdii.polling._reset_to_default_addressing") as mock_reset:
+            _apply_can_context(transport, CanContext(), api, previous_context=prev)
+            mock_reset.assert_called_once_with(transport, api)
+        calls = [call.args[0] for call in transport.write_bytes.call_args_list]
+        assert calls == [b"ATFCSM0\r"]
+
 
 class TestResetToDefaultAddressing:
     """The _reset_to_default_addressing function (C2 fix)."""
@@ -184,7 +275,7 @@ class TestResetToDefaultAddressing:
         assert any(b"ATSH7DF" in c for c in calls)  # broadcast header
 
     def test_29bit_protocol_sends_18db33f1(self) -> None:
-        """Protocol 7 (29-bit CAN) resets to ATSH18DB33F1."""
+        """Protocol 7 (29-bit CAN) resets via ATCP18 + ATSHDB33F1."""
         transport = MagicMock()
         api = MagicMock()
         with patch(
@@ -193,7 +284,7 @@ class TestResetToDefaultAddressing:
         ):
             _reset_to_default_addressing(transport, api)
         calls = [call.args[0] for call in transport.write_bytes.call_args_list]
-        assert any(b"ATSH18DB33F1" in c for c in calls)
+        assert calls == [b"ATCRA\r", b"ATCP18\r", b"ATSHDB33F1\r"]
 
     def test_unknown_protocol_sends_atd(self) -> None:
         """Unknown protocol falls back to ATD (set all defaults)."""

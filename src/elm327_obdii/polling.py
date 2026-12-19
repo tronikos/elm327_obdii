@@ -23,11 +23,11 @@ from typing import Any
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bluetooth_data_tools import monotonic_time_coarse
-from obdii import Command, Connection, Mode, Response
+from obdii import Command, Connection, Mode, Protocol, Response
 from obdii.transports.transport_base import TransportBase
 
 from ._core.can_context import CanContext, context_for_custom_pid
-from ._core.elm327_parsing import extract_protocol_number, extract_voltage
+from ._core.elm327_parsing import extract_protocol_number, extract_voltage, is_hex
 from ._core.fmt_evaluator import FmtValidationError, make_fmt_evaluator
 from ._core.query_items import (
     CustomQueryItem,
@@ -359,11 +359,84 @@ def _create_connection(
         return None
 
 
+def _normalize_at(cmd: str) -> str:
+    """Normalize an AT command for comparison (uppercase, no whitespace)."""
+    return "".join(cmd.split()).upper()
+
+
+def _split_extra_init(extra_init: str | None) -> tuple[list[str], list[str]]:
+    """Split ``extra_init`` into ``(protocol_cmds, other_cmds)``.
+
+    Protocol selection commands (``ATSP*`` / ``ATTP*``) must run before
+    ``ATCP``/``ATSH``/``ATCRA`` because changing the active protocol resets
+    or reinterprets header and filter settings on ELM327 adapters.
+    """
+    if not extra_init:
+        return [], []
+    proto_cmds: list[str] = []
+    other_cmds: list[str] = []
+    for raw_cmd in extra_init.split(";"):
+        cmd = raw_cmd.strip()
+        if not cmd:
+            continue
+        if _normalize_at(cmd).startswith(("ATSP", "ATTP")):
+            proto_cmds.append(cmd)
+        else:
+            other_cmds.append(cmd)
+    return proto_cmds, other_cmds
+
+
+def _has_custom_flow_control(cmds: list[str]) -> bool:
+    """Return True if any AT command enables non-default CAN flow control."""
+    for cmd in cmds:
+        norm = _normalize_at(cmd)
+        if norm.startswith("ATFCSM") and norm != "ATFCSM0":
+            return True
+    return False
+
+
+def _send_can_header(transport: TransportBase, header: str) -> None:
+    """Set the CAN transmit header, using ATCP + 6-char ATSH for 29-bit IDs.
+
+    Genuine ELM327 adapters (v1.4b-v2.3) and many v1.5 clones only accept
+    3-hex (11-bit) or 6-hex (29-bit) arguments to ``ATSH``, with ``ATCP``
+    setting the upper 5 priority bits. Splitting 8-hex-char 29-bit IDs into
+    ``ATCP`` + 6-char ``ATSH`` works across both genuine ELM327 and STN/Vgate
+    adapters.
+    """
+    normalized = header.strip().upper()
+    if len(normalized) == 8 and is_hex(normalized):
+        _send_at(transport, f"ATCP{normalized[:2]}")
+        _send_at(transport, f"ATSH{normalized[2:]}")
+    else:
+        _send_at(transport, f"ATSH{normalized}")
+
+
+def _send_extra_at(
+    transport: TransportBase,
+    cmd: str,
+    unsupported: set[str] | None,
+) -> None:
+    """Send an optional AT command, caching commands rejected with ``?``."""
+    if unsupported and cmd in unsupported:
+        _LOGGER.debug("AT %s skipped (unsupported by adapter)", cmd)
+        return
+    resp = _send_at(transport, cmd)
+    if b"?" in resp and unsupported is not None:
+        _LOGGER.warning(
+            "Adapter does not support %s — skipping on future polls",
+            cmd,
+        )
+        unsupported.add(cmd)
+
+
 def _apply_can_context(
     transport: TransportBase,
     context: CanContext,
     api: Connection,
     unsupported: set[str] | None = None,
+    *,
+    previous_context: CanContext | None = None,
 ) -> None:
     """Send the AT commands needed to transition to ``context``.
 
@@ -376,28 +449,51 @@ def _apply_can_context(
     at reset time - by then the adapter has locked onto whatever
     protocol the profile init or the last group's ``extra_init`` set.
     """
+    prev_proto_cmds, prev_other_cmds = _split_extra_init(
+        previous_context.extra_init if previous_context else None
+    )
+    prev_proto = _normalize_at(prev_proto_cmds[-1]) if prev_proto_cmds else None
+    prev_had_custom_fc = _has_custom_flow_control(prev_other_cmds)
+
     if context.header is None and context.filter is None and not context.extra_init:
+        if prev_had_custom_fc:
+            _send_extra_at(transport, "ATFCSM0", unsupported)
         _reset_to_default_addressing(transport, api)
         return
+
+    proto_cmds, other_cmds = _split_extra_init(context.extra_init)
+    if proto_cmds:
+        for cmd in proto_cmds:
+            norm = _normalize_at(cmd)
+            if norm == prev_proto:
+                continue
+            if (
+                norm == "ATSP7"
+                and prev_proto is None
+                and getattr(api, "protocol", None) == Protocol.ISO_15765_4_CAN_D
+            ):
+                # Adapter already locked onto 250 kbps 29-bit CAN; keep it.
+                continue
+            _send_extra_at(transport, cmd, unsupported)
+    elif prev_proto in ("ATSP7", "ATSP9") and context.header is not None:
+        hdr = context.header.strip()
+        if len(hdr) == 3 and is_hex(hdr):
+            # Returning from an explicit 29-bit context to an 11-bit context.
+            fallback = "ATSP8" if prev_proto == "ATSP9" else "ATSP6"
+            _send_extra_at(transport, fallback, unsupported)
+
     if context.header is not None:
-        _send_at(transport, f"ATSH{context.header}")
+        _send_can_header(transport, context.header)
     if context.filter is not None:
         _send_at(transport, f"ATCRA{context.filter}")
-    if context.extra_init:
-        for cmd in context.extra_init.split(";"):
-            cmd = cmd.strip()
-            if not cmd:
-                continue
-            if unsupported and cmd in unsupported:
-                _LOGGER.debug("AT %s skipped (unsupported by adapter)", cmd)
-                continue
-            resp = _send_at(transport, cmd)
-            if b"?" in resp and unsupported is not None:
-                _LOGGER.warning(
-                    "Adapter does not support %s — skipping on future polls",
-                    cmd,
-                )
-                unsupported.add(cmd)
+    elif previous_context is not None and previous_context.filter is not None:
+        _send_at(transport, "ATCRA")
+
+    has_fc_mode = any(_normalize_at(c).startswith("ATFCSM") for c in other_cmds)
+    if prev_had_custom_fc and not has_fc_mode:
+        _send_extra_at(transport, "ATFCSM0", unsupported)
+    for cmd in other_cmds:
+        _send_extra_at(transport, cmd, unsupported)
 
 
 def _reset_to_default_addressing(transport: TransportBase, api: Connection) -> None:
@@ -413,7 +509,7 @@ def _reset_to_default_addressing(transport: TransportBase, api: Connection) -> N
     Protocol numbers (from ``ATDPN``, probed lazily here so the value
     reflects whatever the last group's init left active):
       6, 8 = 11-bit CAN  -> ``ATSH7DF``  (functional broadcast)
-      7, 9 = 29-bit CAN  -> ``ATSH18DB33F1``  (functional broadcast)
+      7, 9 = 29-bit CAN  -> ``ATCP18`` + ``ATSHDB33F1``  (functional broadcast)
       others (1-5, A-C, None)  = ``ATD``  (set all defaults; heavy but correct)
     """
     _send_at(transport, "ATCRA")
@@ -421,7 +517,7 @@ def _reset_to_default_addressing(transport: TransportBase, api: Connection) -> N
     if protocol in ("6", "8"):
         _send_at(transport, "ATSH7DF")
     elif protocol in ("7", "9"):
-        _send_at(transport, "ATSH18DB33F1")
+        _send_can_header(transport, "18DB33F1")
     else:
         # Unknown or non-CAN protocol - ATD is the only safe universal
         # reset. The caller's profile-level init (ATSPn/ATSTn) must be
@@ -492,7 +588,13 @@ def _run_query_plan(
                 context.filter,
                 context.extra_init,
             )
-            _apply_can_context(api.transport, context, api, unsupported)
+            _apply_can_context(
+                api.transport,
+                context,
+                api,
+                unsupported,
+                previous_context=ctx,
+            )
             ctx = context
 
         for item in items:
